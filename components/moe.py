@@ -1,143 +1,146 @@
 
 """
-DeepSeek-V4-Style Mixture of Experts
-=====================================
+Mixture of Experts (MoE)
+========================
 
-PURPOSE:
-    Replace a standard Transformer MLP with a routed MoE layer.
+Purpose:
+    Replace a standard Transformer MLP with a collection
+    of routed SwiGLU experts and an optional shared expert.
 
-INPUT:
+Dependencies:
+    swiglu.py:
+        SwiGLU(dim, hidden_dim, bias=False)
+
+    router.py:
+        MoERouter
+
+Input:
     x: Tensor [batch_size, seq_len, hidden_size]
 
-INITIALIZATION VARIABLES:
-    hidden_size:           Transformer embedding dimension.
-    intermediate_size:     Hidden dimension inside each expert.
-    num_experts:           Number of routed experts.
-    top_k:                 Number of active routed experts per token.
-    scoring_func:          Router scoring function.
-    routed_scaling_factor: Routing weight multiplier.
-    swiglu_limit:          Optional SwiGLU activation clamp.
-    use_expert_bias:       Enable router correction bias.
-    shared_expert:         Enable one always-active expert.
+Initialization variables:
+    hidden_size:
+        Transformer embedding dimension.
 
-OPERATIONS:
-    1. Flatten input tokens.
-    2. Calculate router scores.
-    3. Select top-k experts for every token.
-    4. Dispatch tokens to their selected experts.
-    5. Multiply expert outputs by routing weights.
-    6. Accumulate routed expert outputs.
-    7. Add shared expert output.
-    8. Restore original input shape.
+    intermediate_size:
+        Internal dimension of each routed expert.
 
-OUTPUT:
+    num_experts:
+        Number of routed experts.
+
+    top_k:
+        Number of routed experts activated per token.
+
+    scoring_func:
+        Router scoring function.
+
+    routed_scaling_factor:
+        Routing weight multiplier.
+
+    shared_expert:
+        Enables one always-active shared expert.
+
+    shared_intermediate_size:
+        Internal dimension of the shared expert.
+        Defaults to intermediate_size.
+
+    use_expert_bias:
+        Enables auxiliary-loss-free routing correction.
+
+    bias_update_rate:
+        Correction bias adjustment magnitude.
+
+Forward output:
     Tensor [batch_size, seq_len, hidden_size]
 
-EXPERT:
-    Each expert is a SwiGLU MLP:
+Operations:
+    1. Flatten input tokens.
+    2. Calculate top-k expert assignments.
+    3. Dispatch tokens to their selected experts.
+    4. Run the external SwiGLU component.
+    5. Weight expert outputs by routing scores.
+    6. Accumulate routed outputs in FP32.
+    7. Add the shared expert output.
+    8. Restore the original input shape and dtype.
 
-        gate = SiLU(W1(x))
-        up   = W3(x)
-        out  = W2(gate * up)
+Router statistics:
+    Expert assignment counts are accumulated across forward calls.
 
-NOTES:
-    - FP32 activation multiplication and output accumulation.
-    - Expert weights follow the model's parameter dtype.
-    - Shared expert processes every token.
-    - Uses standard PyTorch dispatch operations.
-    - Reference implementation; Python expert dispatch is
-      not optimized for maximum GPU throughput.
+    update_router_bias():
+        Updates router correction bias and resets accumulated counts.
+
+    reset_router_stats():
+        Clears accumulated counts without updating bias.
+
+Notes:
+    - Uses standard PyTorch operations.
+    - No Triton or custom CUDA kernels.
+    - Expert dispatch uses a reference Python loop.
+    - Shared expert is not multiplied by a routing weight.
 """
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+import torch.distributed as dist
 
-from .router import DeepseekV4Router
+from .swiglu import SwiGLU
+from .router import MoERouter
 
 
 # ==========================================================
 # Individual SwiGLU Expert
 # ==========================================================
 
-class DeepseekV4Expert(nn.Module):
+class SwiGLUExpert(nn.Module):
     """
     One independent SwiGLU MLP expert.
 
-    INPUT:
-        x: Tensor [num_tokens, hidden_size]
+    Uses the existing external swiglu.py component.
 
-    VARIABLES:
-        hidden_size:      Input/output dimension.
-        intermediate_size: Expert's internal dimension.
-        swiglu_limit:     Optional activation clamp.
+    Input:
+        x: [num_tokens, hidden_size]
 
-    OUTPUT:
-        Tensor [num_tokens, hidden_size]
+    Variables:
+        hidden_size:
+            Input and output dimension.
+
+        intermediate_size:
+            Internal SwiGLU dimension.
+
+    Output:
+        [num_tokens, hidden_size]
     """
 
     def __init__(
         self,
         hidden_size: int,
         intermediate_size: int,
-        swiglu_limit: float = 0.0,
     ):
         super().__init__()
 
-        self.w1 = nn.Linear(
-            hidden_size,
-            intermediate_size,
-            bias=False
+        self.mlp = SwiGLU(
+            dim=hidden_size,
+            hidden_dim=intermediate_size,
+            bias=False,
         )
-
-        self.w3 = nn.Linear(
-            hidden_size,
-            intermediate_size,
-            bias=False
-        )
-
-        self.w2 = nn.Linear(
-            intermediate_size,
-            hidden_size,
-            bias=False
-        )
-
-        self.swiglu_limit = swiglu_limit
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
 
-        # Gate and up projections.
-        gate = self.w1(x).float()
-        up = self.w3(x).float()
-
-        # Optional activation clamping.
-        if self.swiglu_limit > 0:
-
-            up = up.clamp(
-                -self.swiglu_limit,
-                self.swiglu_limit
-            )
-
-            gate = gate.clamp(
-                max=self.swiglu_limit
-            )
-
-        # SwiGLU activation in FP32.
-        hidden = F.silu(gate) * up
-
-        # Down projection using parameter dtype.
-        output = self.w2(
-            hidden.to(self.w2.weight.dtype)
+        # Match input dtype with the expert parameters.
+        x = x.to(
+            dtype=self.mlp.gate_proj.weight.dtype
         )
 
-        return output
+        # External SwiGLU handles:
+        # gate projection -> up projection -> SiLU
+        # -> elementwise multiplication -> down projection.
+        return self.mlp(x)
 
 
 # ==========================================================
 # Complete Mixture of Experts
 # ==========================================================
 
-class DeepseekV4MoE(nn.Module):
+class MixtureOfExperts(nn.Module):
 
     def __init__(
         self,
@@ -147,9 +150,10 @@ class DeepseekV4MoE(nn.Module):
         top_k: int = 2,
         scoring_func: str = "sqrtsoftplus",
         routed_scaling_factor: float = 1.0,
-        swiglu_limit: float = 0.0,
-        use_expert_bias: bool = True,
         shared_expert: bool = True,
+        shared_intermediate_size: int = None,
+        use_expert_bias: bool = True,
+        bias_update_rate: float = 0.001,
     ):
         super().__init__()
 
@@ -157,16 +161,34 @@ class DeepseekV4MoE(nn.Module):
         # Configuration
         # --------------------------------------------------
 
+        if hidden_size <= 0:
+            raise ValueError("hidden_size must be positive")
+
+        if intermediate_size <= 0:
+            raise ValueError("intermediate_size must be positive")
+
+        if shared_intermediate_size is None:
+            shared_intermediate_size = intermediate_size
+
+        if shared_intermediate_size <= 0:
+            raise ValueError(
+                "shared_intermediate_size must be positive"
+            )
+
+        if bias_update_rate < 0:
+            raise ValueError("bias_update_rate cannot be negative")
+
         self.hidden_size = hidden_size
         self.num_experts = num_experts
         self.top_k = top_k
-        self.has_shared_expert = shared_expert
+
+        self.bias_update_rate = bias_update_rate
 
         # --------------------------------------------------
         # Router
         # --------------------------------------------------
 
-        self.router = DeepseekV4Router(
+        self.router = MoERouter(
             hidden_size=hidden_size,
             num_experts=num_experts,
             top_k=top_k,
@@ -176,48 +198,144 @@ class DeepseekV4MoE(nn.Module):
         )
 
         # --------------------------------------------------
-        # Routed experts
+        # Routed SwiGLU experts
         # --------------------------------------------------
 
         self.experts = nn.ModuleList([
 
-            DeepseekV4Expert(
+            SwiGLUExpert(
                 hidden_size=hidden_size,
                 intermediate_size=intermediate_size,
-                swiglu_limit=swiglu_limit,
             )
 
             for _ in range(num_experts)
         ])
 
         # --------------------------------------------------
-        # Always-active shared expert
+        # Shared SwiGLU expert
         # --------------------------------------------------
 
         if shared_expert:
 
-            self.shared_expert = DeepseekV4Expert(
+            self.shared_expert = SwiGLUExpert(
                 hidden_size=hidden_size,
-                intermediate_size=intermediate_size,
-                swiglu_limit=swiglu_limit,
+                intermediate_size=shared_intermediate_size,
             )
 
         else:
+
             self.shared_expert = None
+
+        # --------------------------------------------------
+        # Accumulated expert assignment statistics
+        # --------------------------------------------------
+
+        self.register_buffer(
+            "pending_expert_counts",
+            torch.zeros(
+                num_experts,
+                dtype=torch.long,
+            ),
+            persistent=False,
+        )
+
+    # ======================================================
+    # Router statistics
+    # ======================================================
+
+    @torch.no_grad()
+    def reset_router_stats(self):
+        """
+        Reset accumulated expert assignment counts.
+
+        Call when starting a new statistics collection period.
+        """
+
+        self.pending_expert_counts.zero_()
+
+    @torch.no_grad()
+    def get_router_stats(self):
+        """
+        Output:
+            Tensor [num_experts]
+            Total assignments accumulated since last reset.
+        """
+
+        return self.pending_expert_counts.clone()
+
+    @torch.no_grad()
+    def update_router_bias(self):
+        """
+        Update correction bias after an optimizer step.
+
+        Counts are accumulated over forward calls, allowing
+        multiple microbatches to contribute to one update.
+
+        In distributed training, assignment counts are
+        aggregated across workers before updating the bias.
+
+        Call:
+            moe.update_router_bias()
+        """
+
+        counts = self.pending_expert_counts.clone()
+
+        # Aggregate assignments across distributed workers.
+        if dist.is_available() and dist.is_initialized():
+
+            dist.all_reduce(
+                counts,
+                op=dist.ReduceOp.SUM,
+            )
+
+        # Update correction bias.
+        self.router.update_bias(
+            expert_counts=counts,
+            update_rate=self.bias_update_rate,
+        )
+
+        # Start a fresh collection period.
+        self.reset_router_stats()
+
+        return counts
 
     # ======================================================
     # Forward
     # ======================================================
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        track_router_stats: bool = True,
+    ) -> torch.Tensor:
+        """
+        Input:
+            x: [B, T, hidden_size]
 
-        # Preserve original dimensions.
+            track_router_stats:
+                Accumulate expert assignments for later
+                load-balancing bias updates.
+
+        Output:
+            [B, T, hidden_size]
+        """
+
+        if x.shape[-1] != self.hidden_size:
+            raise ValueError(
+                f"Expected hidden dimension {self.hidden_size}, "
+                f"got {x.shape[-1]}"
+            )
+
         original_shape = x.shape
+        original_dtype = x.dtype
 
-        # Flatten batch and sequence dimensions.
+        # --------------------------------------------------
+        # Flatten tokens
+        # --------------------------------------------------
+
         x_flat = x.reshape(
             -1,
-            self.hidden_size
+            self.hidden_size,
         )
 
         # --------------------------------------------------
@@ -226,57 +344,82 @@ class DeepseekV4MoE(nn.Module):
 
         weights, indices = self.router(x_flat)
 
-        # FP32 output accumulator.
+        # --------------------------------------------------
+        # Collect expert assignment counts
+        # --------------------------------------------------
+
+        if track_router_stats:
+
+            with torch.no_grad():
+
+                counts = torch.bincount(
+                    indices.detach().reshape(-1),
+                    minlength=self.num_experts,
+                )
+
+                self.pending_expert_counts.add_(
+                    counts.to(
+                        device=self.pending_expert_counts.device,
+                        dtype=self.pending_expert_counts.dtype,
+                    )
+                )
+
+        # --------------------------------------------------
+        # FP32 output accumulator
+        # --------------------------------------------------
+
         output = torch.zeros(
             x_flat.shape,
-            device=x.device,
-            dtype=torch.float32
+            device=x_flat.device,
+            dtype=torch.float32,
         )
 
         # --------------------------------------------------
-        # Token dispatch and expert computation
+        # Routed expert execution
         # --------------------------------------------------
 
         for expert_id, expert in enumerate(self.experts):
 
-            # Find tokens assigned to this expert.
-            token_idx, topk_idx = torch.where(
+            # Locate tokens assigned to this expert.
+            token_indices, topk_positions = torch.where(
                 indices == expert_id
             )
 
-            # Skip unused experts.
-            if token_idx.numel() == 0:
+            # No tokens assigned: skip this expert.
+            if token_indices.numel() == 0:
                 continue
 
             # Gather selected tokens.
             expert_input = x_flat.index_select(
                 0,
-                token_idx
+                token_indices,
             )
 
-            # Run expert MLP.
+            # Run external SwiGLU expert.
             expert_output = expert(
                 expert_input
             ).float()
 
-            # Retrieve corresponding routing weights.
+            # Obtain corresponding routing weights.
             expert_weights = weights[
-                token_idx,
-                topk_idx
-            ].float().unsqueeze(-1)
+                token_indices,
+                topk_positions,
+            ].unsqueeze(-1)
 
             # Weighted expert contribution.
-            contribution = expert_output * expert_weights
+            contribution = (
+                expert_output * expert_weights
+            )
 
             # Accumulate contributions.
             output = output.index_add(
                 0,
-                token_idx,
-                contribution
+                token_indices,
+                contribution,
             )
 
         # --------------------------------------------------
-        # Shared expert
+        # Shared expert execution
         # --------------------------------------------------
 
         if self.shared_expert is not None:
@@ -288,9 +431,9 @@ class DeepseekV4MoE(nn.Module):
             output = output + shared_output
 
         # --------------------------------------------------
-        # Restore dimensions and dtype
+        # Restore original shape and dtype
         # --------------------------------------------------
 
-        return output.to(x.dtype).reshape(
-            original_shape
-        )
+        return output.to(
+            dtype=original_dtype
+        ).reshape(original_shape)
