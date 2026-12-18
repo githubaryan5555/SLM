@@ -1,39 +1,56 @@
 
 """
-DeepSeek-V4-Style MoE Router
-============================
+MoE Router
+==========
 
-PURPOSE:
-    Calculate routing scores and select the top-k experts for each token.
+Purpose:
+    Select the top-k experts for every input token.
 
-INPUT:
-    x: Tensor [num_tokens, hidden_size]
+Input:
+    x: Tensor [..., hidden_size]
 
-INITIALIZATION VARIABLES:
-    hidden_size:           Transformer embedding dimension.
-    num_experts:           Total number of routed experts.
-    top_k:                 Number of experts selected per token.
-    scoring_func:          "sqrtsoftplus", "softmax", or "sigmoid".
-    routed_scaling_factor: Multiplier applied to routing weights.
-    use_expert_bias:        Enable auxiliary-loss-free correction bias.
+Initialization variables:
+    hidden_size:
+        Transformer embedding dimension.
 
-OPERATIONS:
-    1. Project tokens into expert scores.
+    num_experts:
+        Total number of routed experts.
+
+    top_k:
+        Number of experts selected per token.
+
+    scoring_func:
+        "sqrtsoftplus", "softmax", or "sigmoid".
+
+    routed_scaling_factor:
+        Multiplier applied to the final routing weights.
+
+    use_expert_bias:
+        Enables auxiliary-loss-free expert load balancing.
+
+Forward output:
+    weights: Tensor [num_tokens, top_k], FP32.
+    indices: Tensor [num_tokens, top_k], int64.
+
+Operations:
+    1. Calculate expert scores.
     2. Apply the selected scoring function.
     3. Add correction bias for expert selection.
     4. Select top-k experts.
-    5. Gather original scores (without correction bias).
-    6. Normalize routing weights when required.
-    7. Apply routed scaling.
+    5. Gather original scores without correction bias.
+    6. Normalize selected weights when required.
+    7. Apply routing scale.
 
-OUTPUT:
-    weights: Tensor [num_tokens, top_k]
-    indices: Tensor [num_tokens, top_k]
+Bias update:
+    update_bias(expert_counts, update_rate)
 
-NOTES:
-    - All routing scores are calculated in FP32.
-    - Correction bias does not receive gradients.
-    - update_bias() can be called after a training step.
+    Underused experts receive positive bias adjustments.
+    Overused experts receive negative bias adjustments.
+
+Notes:
+    - Router scores and routing weights use FP32.
+    - Correction bias is not gradient-trained.
+    - Bias updates happen outside the optimizer.
     - No Triton or custom CUDA kernels.
 """
 
@@ -42,7 +59,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class DeepseekV4Router(nn.Module):
+class MoERouter(nn.Module):
 
     def __init__(
         self,
@@ -59,22 +76,32 @@ class DeepseekV4Router(nn.Module):
         # Configuration
         # --------------------------------------------------
 
-        self.hidden_size = hidden_size
-        self.num_experts = num_experts
-        self.top_k = top_k
+        if hidden_size <= 0:
+            raise ValueError("hidden_size must be positive")
 
-        self.scoring_func = scoring_func.lower()
-        self.route_scale = routed_scaling_factor
+        if num_experts <= 0:
+            raise ValueError("num_experts must be positive")
 
         if not 1 <= top_k <= num_experts:
             raise ValueError("top_k must be between 1 and num_experts")
 
-        if self.scoring_func not in {
-            "softmax", "sigmoid", "sqrtsoftplus"
-        }:
+        scoring_func = scoring_func.lower()
+
+        if scoring_func not in (
+            "softmax",
+            "sigmoid",
+            "sqrtsoftplus",
+        ):
             raise ValueError(
                 f"Unsupported scoring function: {scoring_func}"
             )
+
+        self.hidden_size = hidden_size
+        self.num_experts = num_experts
+        self.top_k = top_k
+
+        self.scoring_func = scoring_func
+        self.routed_scaling_factor = routed_scaling_factor
 
         # --------------------------------------------------
         # Router projection
@@ -86,39 +113,51 @@ class DeepseekV4Router(nn.Module):
 
         nn.init.kaiming_uniform_(
             self.weight,
-            a=5 ** 0.5
+            a=5 ** 0.5,
         )
 
         # --------------------------------------------------
-        # Expert correction bias
+        # Auxiliary-loss-free correction bias
         # --------------------------------------------------
 
         if use_expert_bias:
+
             self.register_buffer(
                 "expert_bias",
-                torch.zeros(num_experts)
+                torch.zeros(num_experts),
             )
+
         else:
+
             self.register_buffer(
                 "expert_bias",
-                None
+                None,
             )
 
     # ======================================================
-    # Calculate expert scores
+    # Expert scoring
     # ======================================================
 
     def get_scores(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Input:
+            x: [num_tokens, hidden_size]
 
-        # FP32 routing for numerical stability.
+        Output:
+            scores: [num_tokens, num_experts], FP32
+        """
+
         scores = F.linear(
             x.float(),
-            self.weight.float()
+            self.weight.float(),
         )
 
         if self.scoring_func == "softmax":
 
-            scores = F.softmax(scores, dim=-1)
+            scores = F.softmax(
+                scores,
+                dim=-1,
+            )
 
         elif self.scoring_func == "sigmoid":
 
@@ -133,46 +172,65 @@ class DeepseekV4Router(nn.Module):
         return scores
 
     # ======================================================
-    # Forward: select experts
+    # Forward: top-k routing
     # ======================================================
 
     def forward(self, x: torch.Tensor):
+        """
+        Input:
+            x: [num_tokens, hidden_size]
+
+        Output:
+            weights: [num_tokens, top_k], FP32
+            indices: [num_tokens, top_k], int64
+        """
 
         # Original scores are used for routing weights.
         original_scores = self.get_scores(x)
 
-        # Correction bias affects selection only.
-        selection_scores = original_scores
-
+        # Correction bias changes expert selection only.
         if self.expert_bias is not None:
+
             selection_scores = (
-                original_scores + self.expert_bias.float()
+                original_scores
+                + self.expert_bias.float()
             )
 
-        # Select top-k experts per token.
+        else:
+
+            selection_scores = original_scores
+
+        # Select top-k experts.
         indices = torch.topk(
             selection_scores,
             k=self.top_k,
-            dim=-1
+            dim=-1,
         ).indices
 
-        # Gather uncorrected scores.
+        # Gather original scores without correction bias.
         weights = original_scores.gather(
             dim=-1,
-            index=indices
+            index=indices,
         )
 
-        # Normalize selected weights for non-softmax scoring.
+        # Normalize selected scores for sigmoid and
+        # sqrtsoftplus routing.
+        #
+        # Softmax scores are already normalized across
+        # all experts, so they are not renormalized here.
         if self.scoring_func != "softmax":
 
             weights = weights / (
-                weights.sum(dim=-1, keepdim=True) + 1e-20
+                weights.sum(
+                    dim=-1,
+                    keepdim=True,
+                ) + 1e-20
             )
 
-        # Scale routing weights.
-        weights = weights * self.route_scale
+        # Apply routed scaling factor.
+        weights = weights * self.routed_scaling_factor
 
-        return weights.to(x.dtype), indices
+        return weights, indices
 
     # ======================================================
     # Auxiliary-loss-free bias update
@@ -185,34 +243,45 @@ class DeepseekV4Router(nn.Module):
         update_rate: float = 0.001,
     ):
         """
-        Update correction bias using observed expert loads.
+        Update correction bias from observed expert loads.
 
-        INPUT:
-            expert_counts: Tensor [num_experts]
-                Number of tokens routed to each expert.
+        Input:
+            expert_counts:
+                [num_experts]
+                Number of token assignments per expert.
 
-            update_rate: Bias adjustment magnitude.
+            update_rate:
+                Bias adjustment magnitude.
 
-        OPERATION:
-            Underused experts receive a positive adjustment.
-            Overused experts receive a negative adjustment.
+        Operation:
+            Underused experts receive positive adjustments.
+            Overused experts receive negative adjustments.
 
-        CALL:
+        Call:
             router.update_bias(expert_counts)
         """
 
         if self.expert_bias is None:
             return
 
+        if update_rate < 0:
+            raise ValueError("update_rate cannot be negative")
+
         counts = expert_counts.to(
             device=self.expert_bias.device,
-            dtype=torch.float32
+            dtype=torch.float32,
         )
 
-        target = counts.sum() / self.num_experts
+        if counts.numel() != self.num_experts:
+            raise ValueError("Invalid expert_counts size")
 
-        adjustment = torch.sign(target - counts)
+        target_load = counts.sum() / self.num_experts
+
+        adjustment = torch.sign(
+            target_load - counts
+        )
 
         self.expert_bias.add_(
-            adjustment * update_rate
+            adjustment.to(self.expert_bias.dtype)
+            * update_rate
         )
