@@ -280,12 +280,17 @@ class CausalSelfAttention(nn.Module):
                 "Input and attention module must be on the same device."
             )
 
+        # Autocast handles compatible mixed-precision Linear operations.
+        # Outside autocast, require matching input and weight dtypes.
         if x.dtype != self.q_proj.weight.dtype:
-            raise ValueError(
-                "Input and projection weights must have compatible "
-                "dtypes. Use the same dtype or an appropriate "
-                "autocast context."
-            )
+            autocast_enabled = torch.is_autocast_enabled("cuda")
+
+        if not autocast_enabled:
+                raise ValueError(
+                    f"Input dtype ({x.dtype}) and projection weight dtype "
+                    f"({self.q_proj.weight.dtype}) do not match. "
+                    "Use matching dtypes or CUDA autocast."
+                )
 
         B, T, C = x.shape
 
