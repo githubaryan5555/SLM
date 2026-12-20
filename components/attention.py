@@ -1,91 +1,27 @@
+
 """
-attention.py
-================================================================
+Grouped Query Attention (GQA) + PyTorch Scaled Dot Product Attention.
 
-Grouped Query Attention (GQA) + Scaled Dot Product Attention
-using PyTorch native SDPA.
-
-COMPONENTS:
+Components:
     - Q/K/V linear projections
-    - External RoPE + YaRN from rope.py
+    - External RoPE
     - Grouped Query Attention
-    - PyTorch scaled_dot_product_attention
+    - Native PyTorch SDPA
     - Output projection
+    - Residual dropout
 
-ARCHITECTURE:
+Input:
+    x: [batch, sequence_length, n_embd]
 
-    Input [B, T, n_embd]
-              |
-        Q / K / V projections
-              |
-        Reshape attention heads
-              |
-        Apply external RoPE to Q and K
-              |
-        Grouped Query Attention
-              |
-        PyTorch SDPA
-              |
-        Merge query heads
-              |
-        Output projection
-              |
-        Output [B, T, n_embd]
+Output:
+    [batch, sequence_length, n_embd]
 
-
-INPUT:
-    x:
-        [batch, seq_len, n_embd]
-
-    position_offset:
-        Starting position for RoPE.
-        Default: 0.
-
-    is_causal:
-        Whether to apply causal attention.
-        Default: True.
-
-CONFIGURATION:
-    n_embd:
-        Transformer embedding dimension.
-
-    n_head:
-        Number of query heads.
-
-    n_kv_head:
-        Number of key/value heads.
-
-    rope:
-        External RoPE module from rope.py.
-
-    dropout:
-        Attention and residual dropout probability.
-
-    bias:
-        Enable or disable projection biases.
-
-
-GQA EXAMPLE:
-    n_embd  = 512
-    n_head  = 8
-    n_kv_head = 2
-
-    head_dim = 64
-    groups   = 4
-
-    Each KV head serves 4 query heads.
-
-
-IMPORTANT:
+Notes:
     - RoPE is applied to Q and K only.
-    - RoPE must have dim == head_dim.
-    - GQA is handled by SDPA using enable_gqa=True.
-    - No manually repeated K/V heads.
+    - GQA is handled by SDPA with enable_gqa=True.
+    - No manual K/V repetition.
     - No custom CUDA or Triton kernels.
-    - This implementation handles full-sequence attention.
-    - KV-cache decoding is not implemented here.
-
-================================================================
+    - Full-sequence attention only; no KV cache.
 """
 
 import torch
@@ -129,28 +65,25 @@ class CausalSelfAttention(nn.Module):
             raise ValueError("n_kv_head must be positive.")
 
         if n_embd % n_head != 0:
-            raise ValueError(
-                "n_embd must be divisible by n_head."
-            )
+            raise ValueError("n_embd must be divisible by n_head.")
 
         if n_head % n_kv_head != 0:
-            raise ValueError(
-                "n_head must be divisible by n_kv_head."
-            )
+            raise ValueError("n_head must be divisible by n_kv_head.")
 
         if not isinstance(dropout, (int, float)):
             raise TypeError("dropout must be numeric.")
 
         if not 0.0 <= dropout < 1.0:
-            raise ValueError(
-                "dropout must be in the range [0, 1)."
-            )
+            raise ValueError("dropout must be in the range [0, 1).")
 
         if not isinstance(bias, bool):
             raise TypeError("bias must be a boolean.")
 
         if not isinstance(rope, nn.Module):
             raise TypeError("rope must be a PyTorch nn.Module.")
+
+        if not hasattr(rope, "inv_freq"):
+            raise ValueError("RoPE must expose an inv_freq buffer.")
 
         # ----------------------------------------------------
         # Store configuration
@@ -164,27 +97,18 @@ class CausalSelfAttention(nn.Module):
         self.groups = n_head // n_kv_head
 
         self.dropout = float(dropout)
-
         self.rope = rope
 
         # ----------------------------------------------------
-        # Validate external RoPE configuration
-        #
-        # Your RoPE exposes inv_freq with shape [dim // 2].
-        # Its rotary dimension must match the attention
-        # head dimension.
+        # Validate RoPE dimension
         # ----------------------------------------------------
 
-        if not hasattr(rope, "inv_freq"):
-            raise ValueError(
-                "RoPE must expose an inv_freq buffer."
-            )
+        rope_dim = rope.inv_freq.numel() * 2
 
-        if rope.inv_freq.numel() * 2 != self.head_dim:
+        if rope_dim != self.head_dim:
             raise ValueError(
                 f"RoPE dimension must equal head_dim "
-                f"({self.head_dim}), but got "
-                f"{rope.inv_freq.numel() * 2}."
+                f"({self.head_dim}), but got {rope_dim}."
             )
 
         # ----------------------------------------------------
@@ -210,7 +134,7 @@ class CausalSelfAttention(nn.Module):
         )
 
         # ----------------------------------------------------
-        # Attention output projection
+        # Output projection
         # ----------------------------------------------------
 
         self.o_proj = nn.Linear(
@@ -219,7 +143,6 @@ class CausalSelfAttention(nn.Module):
             bias=bias,
         )
 
-        # Residual-path dropout
         self.resid_dropout = nn.Dropout(dropout)
 
     def forward(
@@ -238,22 +161,20 @@ class CausalSelfAttention(nn.Module):
 
         if x.ndim != 3:
             raise ValueError(
-                f"Expected x with 3 dimensions [B, T, C], "
-                f"got {x.ndim}."
+                f"Expected x with shape [B, T, C], got {x.ndim} dimensions."
             )
 
         if not x.is_floating_point():
-            raise TypeError(
-                "Input x must have a floating-point dtype."
-            )
+            raise TypeError("Input x must have a floating-point dtype.")
 
-        if x.size(-1) != self.n_embd:
+        B, T, C = x.shape
+
+        if C != self.n_embd:
             raise ValueError(
-                f"Expected embedding dimension {self.n_embd}, "
-                f"got {x.size(-1)}."
+                f"Expected embedding dimension {self.n_embd}, got {C}."
             )
 
-        if x.size(0) <= 0 or x.size(1) <= 0:
+        if B <= 0 or T <= 0:
             raise ValueError(
                 "Batch size and sequence length must be positive."
             )
@@ -261,47 +182,61 @@ class CausalSelfAttention(nn.Module):
         if not isinstance(position_offset, int) or isinstance(
             position_offset, bool
         ):
-            raise TypeError(
-                "position_offset must be an integer."
-            )
+            raise TypeError("position_offset must be an integer.")
 
         if position_offset < 0:
-            raise ValueError(
-                "position_offset must be non-negative."
-            )
+            raise ValueError("position_offset must be non-negative.")
 
         if not isinstance(is_causal, bool):
-            raise TypeError(
-                "is_causal must be a boolean."
-            )
+            raise TypeError("is_causal must be a boolean.")
 
-        if x.device != self.q_proj.weight.device:
+        # ----------------------------------------------------
+        # Device validation
+        # ----------------------------------------------------
+
+        expected_device = self.q_proj.weight.device
+
+        if x.device != expected_device:
             raise ValueError(
-                "Input and attention module must be on the same device."
+                f"Input is on {x.device}, but attention is on "
+                f"{expected_device}."
             )
 
-        # Autocast handles compatible mixed-precision Linear operations.
-        # Outside autocast, require matching input and weight dtypes.
+        if self.rope.inv_freq.device != x.device:
+            raise ValueError(
+                "RoPE and attention input must be on the same device."
+            )
+
+        # ----------------------------------------------------
+        # Dtype validation
+        #
+        # Outside autocast, Linear requires compatible input
+        # and weight dtypes.
+        #
+        # Inside autocast, PyTorch handles eligible Linear
+        # operations with the configured autocast dtype.
+        # ----------------------------------------------------
+
         if x.dtype != self.q_proj.weight.dtype:
-            autocast_enabled = torch.is_autocast_enabled("cuda")
 
-        if not autocast_enabled:
+            autocast_enabled = torch.is_autocast_enabled(
+                x.device.type
+            )
+
+            if not autocast_enabled:
                 raise ValueError(
-                    f"Input dtype ({x.dtype}) and projection weight dtype "
-                    f"({self.q_proj.weight.dtype}) do not match. "
-                    "Use matching dtypes or CUDA autocast."
+                    f"Input dtype ({x.dtype}) and projection weight "
+                    f"dtype ({self.q_proj.weight.dtype}) do not match. "
+                    f"Use matching dtypes or enable autocast for "
+                    f"{x.device.type}."
                 )
-
-        B, T, C = x.shape
 
         # ----------------------------------------------------
         # Q / K / V projections
         # ----------------------------------------------------
 
         q = self.q_proj(x)
-
         k = self.k_proj(x)
-
         v = self.v_proj(x)
 
         # ----------------------------------------------------
@@ -325,29 +260,17 @@ class CausalSelfAttention(nn.Module):
         ).transpose(1, 2)
 
         # ----------------------------------------------------
-        # Apply external RoPE + YaRN
-        #
-        # Your rope.py accepts one tensor at a time:
-        #
-        # rope(x, position_offset)
-        #
-        # Rotate Q and K independently.
-        # V remains unchanged.
+        # Apply external RoPE
         # ----------------------------------------------------
 
         q = self.rope(q, position_offset)
-
         k = self.rope(k, position_offset)
 
         # ----------------------------------------------------
         # Grouped Query Attention + SDPA
         #
-        # Query heads:  n_head
-        # Key heads:    n_kv_head
-        # Value heads:  n_kv_head
-        #
-        # enable_gqa=True allows SDPA to handle the
-        # grouped-query arrangement internally.
+        # SDPA handles GQA internally.
+        # No manual K/V head repetition.
         # ----------------------------------------------------
 
         y = F.scaled_dot_product_attention(
@@ -355,9 +278,7 @@ class CausalSelfAttention(nn.Module):
             k,
             v,
             attn_mask=None,
-            dropout_p=(
-                self.dropout if self.training else 0.0
-            ),
+            dropout_p=self.dropout if self.training else 0.0,
             is_causal=is_causal,
             enable_gqa=True,
         )
@@ -371,7 +292,6 @@ class CausalSelfAttention(nn.Module):
         # ----------------------------------------------------
 
         y = y.transpose(1, 2).contiguous()
-
         y = y.view(B, T, C)
 
         # ----------------------------------------------------
