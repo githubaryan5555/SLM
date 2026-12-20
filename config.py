@@ -26,8 +26,8 @@ class ModelConfig:
     block_size: int = 256
 
     # Transformer dimensions
-    n_layer: int = 6
-    n_embd: int = 768
+    n_layer: int = 4
+    n_embd: int = 512
     n_head: int = 8
     n_kv_head: int = 4
 
