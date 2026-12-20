@@ -1,16 +1,22 @@
+
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 
 @dataclass
 class ModelConfig:
 
+    # ============================================================
+    # MODEL INFO
+    # ============================================================
+
+    model_name: str = "???M"
+    model_family: str = "5555LM"
+    model_version: str = "0.1test"
+    model_description: str = "suffering"
 
 
-
-
-   
-  
     # ============================================================
     # MODEL VARIABLES
     # ============================================================
@@ -28,6 +34,9 @@ class ModelConfig:
     # Attention / RoPE
     rope_base: float = 10000.0
     rope_scaling_factor: float = 1.0
+    rope_original_max_seq_len: int = 256
+    rope_beta_fast: int = 32
+    rope_beta_slow: int = 1
 
     # Normalization
     rmsnorm_eps: float = 1e-6
@@ -35,6 +44,7 @@ class ModelConfig:
     # General model settings
     dropout: float = 0.0
     bias: bool = False
+    weight_tying: bool = True
 
     # MoE
     num_experts: int = 16
@@ -71,7 +81,7 @@ class ModelConfig:
     min_lr: float = 3e-5
 
     # Optimizer
-    betas: tuple = (0.9, 0.95)
+    betas: tuple[float, float] = (0.9, 0.95)
     weight_decay: float = 0.1
     eps: float = 1e-8
 
@@ -82,11 +92,21 @@ class ModelConfig:
     eval_interval: int = 250
     eval_iters: int = 32
 
+    # Logging and checkpointing
+    log_interval: int = 10
+    save_interval: int = 500
+
     # Runtime
     seed: int = 67
     device: str = "cuda"
     dtype: str = "float16"
     compile: bool = True
+
+    # Samples
+    seed_text_max_tokens: int = 4
+    max_tokens: int = 16
+    train_samples: int = 8
+    val_samples: int = 8
 
 
     # ============================================================
@@ -98,3 +118,4 @@ class ModelConfig:
     val_path: Path = Path("datasets/val.bin")
 
     checkpoint_dir: Path = Path("ckpt_out")
+    resume_from: Optional[Path] = None
