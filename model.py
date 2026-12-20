@@ -81,9 +81,16 @@ class TransformerBlock(nn.Module):
         self.moe_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
 
     def forward(self, x):
-        x = self.attn_norm(x + self.attn(x))
-        x = self.moe_norm(x + self.moe(x))
-        return x
+    x = self.attn_norm(x + self.attn(x))
+
+    x = self.moe_norm(
+        x + self.moe(
+            x,
+            track_router_stats=self.training,
+        )
+    )
+    
+    return x
 
 
 class SLM(nn.Module):
