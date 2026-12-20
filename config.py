@@ -47,7 +47,7 @@ class ModelConfig:
     weight_tying: bool = True
 
     # MoE
-    num_experts: int = 16
+    num_experts: int = 8
     top_k: int = 2
     expert_intermediate_size: int = 512
     use_shared_expert: bool = True
@@ -61,7 +61,7 @@ class ModelConfig:
 
     # Multi-Token Prediction
     mtp_num_heads: int = 0
-    mtp_loss_weight: float = 0.3
+    mtp_loss_weight: float = 0.45
 
 
     # ============================================================
@@ -73,8 +73,8 @@ class ModelConfig:
     warmup_steps: int = 500
 
     # Batch configuration
-    batch_size: int = 128
-    gradient_accumulation_steps: int = 32
+    batch_size: int = 32
+    gradient_accumulation_steps: int = 4
 
     # Learning rate
     learning_rate: float = 3e-4
