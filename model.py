@@ -174,7 +174,7 @@ class SLM(nn.Module):
                 eps=config.rmsnorm_eps,
             )
 
-    def forward(self, idx, targets=None):
+    def forward(self, idx, targets=None, return_loss_components=False,):
         """
         Args:
             idx:
@@ -215,7 +215,9 @@ class SLM(nn.Module):
         logits = self.lm_head(x)
 
         loss = None
-
+        main_loss = None
+        mtp_losses = []
+       
         if targets is not None:
 
             # Main next-token prediction loss.
@@ -246,15 +248,30 @@ class SLM(nn.Module):
                 )
 
                 # Main loss + weighted average MTP loss.
-                loss, _ = mtp_training_loss(
+                loss, mtp_losses = mtp_training_loss(
                     mtp_logits=mtp_logits,
                     tokens=mtp_tokens,
                     main_loss=main_loss,
                     mtp_loss_weight=self.config.mtp_loss_weight,
                 )
 
+        
+        
+        if return_loss_components:
+            if targets is None:
+                raise ValueError(
+                    "targets are required when "
+                    "return_loss_components=True"
+                )
+
+            return logits, loss, {
+                "main": main_loss,
+                "mtp": mtp_losses,
+            }
+
         return logits, loss
 
+    
     @torch.no_grad()
     def generate(
         self,
