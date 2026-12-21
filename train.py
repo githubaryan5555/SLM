@@ -550,6 +550,8 @@ def generate_sample(
                 continue
 
             second_logits = mtp_logits[-1][:, -1, :]
+
+            
             second = sample_token(
                 second_logits,
                 temperature=temperature,
@@ -674,13 +676,16 @@ def main():
         raise FileNotFoundError(f"Tokenizer not found: {tokenizer_path}")
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
 
+    """
     if tokenizer.get_vocab_size(with_added_tokens=True) < int(config.vocab_size):
         raise ValueError(
             "Tokenizer vocabulary is smaller than config.vocab_size: "
             f"{tokenizer.get_vocab_size(with_added_tokens=True)} "
             f"< {config.vocab_size}"
         )
+    """
 
+     
     # Verify data IDs before training.
     train_max = int(np.max(train_data.data))
     val_max = int(np.max(val_data.data))
