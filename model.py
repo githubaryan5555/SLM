@@ -141,6 +141,12 @@ class SLM(nn.Module):
             config.n_embd,
         )
 
+        nn.init.normal_(
+            self.token_embedding.weight,
+            mean=0.0,
+            std=0.02,
+        )
+   
         # Main Transformer.
         self.blocks = nn.ModuleList([
             TransformerBlock(config)
