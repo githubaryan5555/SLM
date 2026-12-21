@@ -549,7 +549,19 @@ def generate_sample(
             if not mtp_logits:
                 continue
 
-            second_logits = mtp_logits[-1][:, -1, :]
+        
+
+            max_mtp = min(
+                max(1, int(config.sample_max_mtp)),
+                len(mtp_logits),
+            )
+
+            second_logits = mtp_logits[max_mtp - 1][:, -1, :]
+
+            
+
+
+
 
             
             second = sample_token(
