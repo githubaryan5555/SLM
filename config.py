@@ -107,7 +107,6 @@ class ModelConfig:
     max_tokens: int = 16
     train_samples: int = 8
     val_samples: int = 8
-    sample_max_mtp: int = 2
 
 
     # ============================================================
