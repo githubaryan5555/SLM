@@ -1,3 +1,4 @@
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -34,9 +35,6 @@ class TransformerBlock(nn.Module):
         Residual + RMSNorm
           |
         Output
-
-    Attention, RoPE, MoE, routing and SwiGLU are
-    imported from the existing components directory.
     """
 
     def __init__(self, config):
@@ -44,7 +42,6 @@ class TransformerBlock(nn.Module):
 
         head_dim = config.n_embd // config.n_head
 
-        # Each block has its own RoPE instance.
         rope = RoPE(
             dim=head_dim,
             original_max_seq_len=config.rope_original_max_seq_len,
@@ -76,7 +73,6 @@ class TransformerBlock(nn.Module):
             bias_update_rate=config.router_bias_update_rate,
         )
 
-        # Post-residual normalization.
         self.attn_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
         self.moe_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
 
@@ -89,7 +85,7 @@ class TransformerBlock(nn.Module):
                 track_router_stats=self.training,
             )
         )
-    
+
         return x
 
 
@@ -97,23 +93,19 @@ class SLM(nn.Module):
     """
     Complete language model.
 
-    Main architecture:
-        Token IDs
-           |
+    Main model:
         Token Embedding
-           |
-        Transformer Blocks
-           |
-        Final RMSNorm
-           |
-        Vocabulary Head
-           |
-        Next-token Logits
+        -> Transformer Blocks
+        -> Final RMSNorm
+        -> Shared LM Head
 
-    Optional:
-        Sequential MTP auxiliary prediction heads.
+    Optional MTP:
+        Main hidden + next-token embedding
+        -> Projection
+        -> Independent Transformer Block
+        -> Shared LM Head
 
-    The embedding and vocabulary head can share weights.
+    Exactly one MTP head is supported.
     """
 
     def __init__(self, config=None):
@@ -122,7 +114,6 @@ class SLM(nn.Module):
         config = config or ModelConfig()
         self.config = config
 
-        # Validate dimensions required by attention and RoPE.
         if config.n_embd % config.n_head != 0:
             raise ValueError("n_embd must be divisible by n_head")
 
@@ -132,10 +123,9 @@ class SLM(nn.Module):
         if (config.n_embd // config.n_head) % 2:
             raise ValueError("Attention head dimension must be even")
 
-        if config.mtp_num_heads < 0:
-            raise ValueError("mtp_num_heads cannot be negative")
+        if config.mtp_num_heads not in (0, 1):
+            raise ValueError("mtp_num_heads must be 0 or 1")
 
-        # Convert token IDs into hidden representations.
         self.token_embedding = nn.Embedding(
             config.vocab_size,
             config.n_embd,
@@ -146,8 +136,7 @@ class SLM(nn.Module):
             mean=0.0,
             std=0.02,
         )
-   
-        # Main Transformer.
+
         self.blocks = nn.ModuleList([
             TransformerBlock(config)
             for _ in range(config.n_layer)
@@ -158,29 +147,49 @@ class SLM(nn.Module):
             config.rmsnorm_eps,
         )
 
-        # Convert hidden representations into vocabulary logits.
         self.lm_head = nn.Linear(
             config.n_embd,
             config.vocab_size,
             bias=False,
         )
 
-        # Optional weight tying saves vocabulary-head parameters.
         if config.weight_tying:
             self.lm_head.weight = self.token_embedding.weight
 
-        # MTP is completely disabled when mtp_num_heads == 0.
         self.mtp = None
 
-        if config.mtp_num_heads > 0:
+        if config.mtp_num_heads == 1:
             self.mtp = SequentialMTP(
                 dim=config.n_embd,
-                num_mtp_heads=config.mtp_num_heads,
                 block_factory=lambda: TransformerBlock(config),
                 eps=config.rmsnorm_eps,
             )
 
-    def forward(self, idx, targets=None, return_loss_components=False,):
+    def _main_forward(self, idx):
+        """
+        Return main-model logits and final hidden states.
+
+        idx:    [B, T]
+        logits: [B, T, vocab_size]
+        hidden: [B, T, n_embd]
+        """
+
+        x = self.token_embedding(idx)
+
+        for block in self.blocks:
+            x = block(x)
+
+        hidden = self.final_norm(x)
+        logits = self.lm_head(hidden)
+
+        return logits, hidden
+
+    def forward(
+        self,
+        idx,
+        targets=None,
+        return_loss_components=False,
+    ):
         """
         Args:
             idx:
@@ -193,9 +202,6 @@ class SLM(nn.Module):
         Returns:
             logits: [B, T, vocab_size]
             loss: scalar or None
-
-        MTP training expects targets to be the next-token
-        sequence corresponding to idx.
         """
 
         if idx.ndim != 2:
@@ -207,26 +213,14 @@ class SLM(nn.Module):
         if targets is not None and targets.shape != idx.shape:
             raise ValueError("targets must have the same shape as idx")
 
-        # Token embeddings.
-        x = self.token_embedding(idx)
-
-        # Main Transformer.
-        for block in self.blocks:
-            x = block(x)
-
-        # Final hidden representations.
-        x = self.final_norm(x)
-
-        # Next-token vocabulary predictions.
-        logits = self.lm_head(x)
+        logits, hidden = self._main_forward(idx)
 
         loss = None
         main_loss = None
         mtp_losses = []
-       
+
         if targets is not None:
 
-            # Main next-token prediction loss.
             main_loss = F.cross_entropy(
                 logits.reshape(-1, logits.size(-1)).float(),
                 targets.reshape(-1),
@@ -237,32 +231,34 @@ class SLM(nn.Module):
             if self.mtp is not None:
 
                 # Reconstruct the original sequence:
-                # idx       = [t0, t1, ..., t(T-1)]
-                # targets   = [t1, t2, ..., tT]
-                # mtp_tokens= [t0, t1, ..., tT]
+                #
+                # idx        = [t0, t1, ..., t(T-1)]
+                # targets    = [t1, t2, ..., tT]
+                # mtp_tokens = [t0, t1, ..., tT]
+
                 mtp_tokens = torch.cat(
                     (idx, targets[:, -1:]),
                     dim=1,
                 )
 
-                # Sequential future-token predictions.
+                # Predict tokens[:, 2:] using MTP1.
                 mtp_logits = self.mtp(
                     tokens=mtp_tokens,
-                    main_hidden=x,
+                    main_hidden=hidden,
                     embedding=self.token_embedding,
                     lm_head=self.lm_head,
                 )
 
-                # Main loss + weighted average MTP loss.
-                loss, mtp_losses = mtp_training_loss(
+                loss, mtp1_loss = mtp_training_loss(
                     mtp_logits=mtp_logits,
                     tokens=mtp_tokens,
                     main_loss=main_loss,
                     mtp_loss_weight=self.config.mtp_loss_weight,
                 )
 
-        
-        
+                # Keep the existing training.py reporting interface.
+                mtp_losses = [mtp1_loss]
+
         if return_loss_components:
             if targets is None:
                 raise ValueError(
@@ -277,7 +273,6 @@ class SLM(nn.Module):
 
         return logits, loss
 
-    
     @torch.no_grad()
     def generate(
         self,
@@ -289,43 +284,136 @@ class SLM(nn.Module):
         """
         Autoregressive generation.
 
-        Uses full-context attention recomputation.
-        KV-cache decoding is not implemented in the
-        existing attention component.
+        When MTP is enabled:
+            1. Main LM predicts one token.
+            2. MTP1 predicts the following token.
+            3. Both tokens are appended.
+
+        MTP1 is used only when another generated token
+        is still permitted by max_new_tokens.
         """
+
+        if idx.ndim != 2:
+            raise ValueError("idx must have shape [B, T]")
 
         if temperature <= 0:
             raise ValueError("temperature must be positive")
+
+        if max_new_tokens < 0:
+            raise ValueError("max_new_tokens cannot be negative")
 
         was_training = self.training
         self.eval()
 
         try:
-            for _ in range(max_new_tokens):
+            generated = 0
 
-                # Keep the context within block_size.
-                idx_cond = idx[:, -self.config.block_size:]
+            while generated < max_new_tokens:
 
-                logits, _ = self(idx_cond)
-                logits = logits[:, -1, :] / temperature
+                # Keep the main-model context within block_size.
+                context = idx[:, -self.config.block_size:]
 
-                # Optional top-k sampling.
-                if top_k is not None:
-                    k = min(top_k, logits.size(-1))
-                    threshold = torch.topk(logits, k).values[:, -1:]
-                    logits = logits.masked_fill(
-                        logits < threshold,
+                logits, _ = self._main_forward(context)
+
+                # ------------------------------------------
+                # First token: main model prediction
+                # ------------------------------------------
+
+                next_logits = logits[:, -1, :].float()
+                next_logits = next_logits / temperature
+
+                if top_k is not None and top_k > 0:
+                    k = min(int(top_k), next_logits.size(-1))
+                    threshold = torch.topk(
+                        next_logits,
+                        k,
+                        dim=-1,
+                    ).values[:, -1:]
+
+                    next_logits = next_logits.masked_fill(
+                        next_logits < threshold,
                         float("-inf"),
                     )
 
-                probabilities = F.softmax(logits, dim=-1)
+                probabilities = F.softmax(next_logits, dim=-1)
 
-                next_token = torch.multinomial(
+                main_token = torch.multinomial(
                     probabilities,
                     num_samples=1,
                 )
 
-                idx = torch.cat((idx, next_token), dim=1)
+                idx = torch.cat((idx, main_token), dim=1)
+                generated += 1
+
+                # No MTP, or no remaining generation budget.
+                if self.mtp is None or generated >= max_new_tokens:
+                    continue
+
+                # ------------------------------------------
+                # Prepare MTP1 input
+                # ------------------------------------------
+
+                # MTP needs main hidden states for the context
+                # containing the newly sampled main token.
+                extended = torch.cat(
+                    (context, main_token),
+                    dim=1,
+                )
+
+                extended = extended[:, -self.config.block_size:]
+
+                _, extended_hidden = self._main_forward(extended)
+
+                # The dummy token is only a shape placeholder.
+                # It is never embedded by MTP because MTP uses
+                # tokens[:, 1:-1].
+                dummy = torch.zeros(
+                    (extended.size(0), 1),
+                    dtype=torch.long,
+                    device=extended.device,
+                )
+
+                mtp_tokens = torch.cat(
+                    (extended, dummy),
+                    dim=1,
+                )
+
+                # ------------------------------------------
+                # Second token: MTP1 prediction
+                # ------------------------------------------
+
+                mtp_logits = self.mtp(
+                    tokens=mtp_tokens,
+                    main_hidden=extended_hidden,
+                    embedding=self.token_embedding,
+                    lm_head=self.lm_head,
+                )
+
+                second_logits = mtp_logits[:, -1, :].float()
+                second_logits = second_logits / temperature
+
+                if top_k is not None and top_k > 0:
+                    k = min(int(top_k), second_logits.size(-1))
+                    threshold = torch.topk(
+                        second_logits,
+                        k,
+                        dim=-1,
+                    ).values[:, -1:]
+
+                    second_logits = second_logits.masked_fill(
+                        second_logits < threshold,
+                        float("-inf"),
+                    )
+
+                probabilities = F.softmax(second_logits, dim=-1)
+
+                mtp1_token = torch.multinomial(
+                    probabilities,
+                    num_samples=1,
+                )
+
+                idx = torch.cat((idx, mtp1_token), dim=1)
+                generated += 1
 
         finally:
             self.train(was_training)
@@ -335,10 +423,7 @@ class SLM(nn.Module):
     @torch.no_grad()
     def update_router_bias(self):
         """
-        Update auxiliary expert-balancing biases.
-
-        Call once after an optimizer step, after all
-        gradient-accumulation microbatches have run.
+        Update router correction biases once after an optimizer step.
         """
 
         counts = []
@@ -347,8 +432,7 @@ class SLM(nn.Module):
             counts.append(block.moe.update_router_bias())
 
         if self.mtp is not None:
-            for block in self.mtp.blocks:
-                counts.append(block.moe.update_router_bias())
+            counts.append(self.mtp.block.moe.update_router_bias())
 
         return counts
 
@@ -360,8 +444,7 @@ class SLM(nn.Module):
             block.moe.reset_router_stats()
 
         if self.mtp is not None:
-            for block in self.mtp.blocks:
-                block.moe.reset_router_stats()
+            self.mtp.block.moe.reset_router_stats()
 
     @torch.no_grad()
     def get_router_stats(self):
@@ -373,10 +456,7 @@ class SLM(nn.Module):
         }
 
         if self.mtp is not None:
-            stats.update({
-                f"mtp_{i}": block.moe.get_router_stats()
-                for i, block in enumerate(self.mtp.blocks)
-            })
+            stats["mtp_0"] = self.mtp.block.moe.get_router_stats()
 
         return stats
 
