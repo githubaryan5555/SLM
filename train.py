@@ -1,17 +1,15 @@
+
 """
 SLM training entry point.
 
 Run from the repository root:
     python train.py
 
-Optional:
+Resume:
     python train.py --resume ckpt_out/5555LM_???M_0000500.pt
 
 Requirements:
     pip install torch numpy tokenizers
-
-The script uses config.py, model.py, components/, datasets/*.bin,
-and tokenizer/tokenizer_8192.json from this repository.
 """
 
 from __future__ import annotations
@@ -36,32 +34,49 @@ from config import ModelConfig
 from model import build_model
 
 
-# ---------------------------------------------------------------------------
-# Configuration and utility functions
-# ---------------------------------------------------------------------------
+# ============================================================
+# GENERAL UTILITIES
+# ============================================================
 
 def config_to_dict(config: ModelConfig) -> dict[str, Any]:
     result = asdict(config)
+
     for key, value in list(result.items()):
         if isinstance(value, Path):
             result[key] = str(value)
+
     return result
 
 
 def safe_filename(value: str) -> str:
-    value = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("._")
+    value = re.sub(
+        r"[^A-Za-z0-9._-]+",
+        "_",
+        str(value),
+    ).strip("._")
+
     return value or "model"
 
 
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
 def get_device(config: ModelConfig) -> torch.device:
-    requested = torch.device(config.device)
-    if requested.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("config.device requests CUDA, but CUDA is unavailable.")
-    return requested
+    device = torch.device(config.device)
+
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but unavailable.")
+
+    return device
 
 
-def get_amp_settings(config: ModelConfig, device: torch.device):
-    name = str(config.dtype).lower()
+def get_amp_settings(config, device):
     aliases = {
         "fp16": torch.float16,
         "float16": torch.float16,
@@ -71,149 +86,192 @@ def get_amp_settings(config: ModelConfig, device: torch.device):
         "fp32": torch.float32,
         "float32": torch.float32,
     }
+
+    name = str(config.dtype).lower()
+
     if name not in aliases:
-        raise ValueError(
-            f"Unsupported config.dtype={config.dtype!r}. "
-            "Use float16, bfloat16, or float32."
-        )
+        raise ValueError(f"Unsupported dtype: {config.dtype}")
 
-    amp_dtype = aliases[name]
+    dtype = aliases[name]
+
     amp_enabled = (
-        device.type == "cuda" and amp_dtype != torch.float32
+        device.type == "cuda" and dtype != torch.float32
     ) or (
-        device.type == "cpu" and amp_dtype == torch.bfloat16
+        device.type == "cpu" and dtype == torch.bfloat16
     )
 
-    # GradScaler is useful for CUDA FP16, not BF16 or FP32.
     scaler_enabled = (
-        device.type == "cuda" and amp_dtype == torch.float16
+        device.type == "cuda" and dtype == torch.float16
     )
-    return amp_dtype, amp_enabled, scaler_enabled
+
+    return dtype, amp_enabled, scaler_enabled
 
 
-def autocast_context(device, amp_dtype, amp_enabled):
+def autocast_context(device, dtype, enabled):
     return torch.autocast(
         device_type=device.type,
-        dtype=amp_dtype,
-        enabled=amp_enabled,
+        dtype=dtype,
+        enabled=enabled,
     )
 
 
-def seed_everything(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+def cuda_sync(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
 
 
 def get_lr(step: int, config: ModelConfig) -> float:
-    """Linear warmup followed by cosine decay to min_lr."""
     peak = float(config.learning_rate)
     floor = float(config.min_lr)
 
     if config.warmup_steps > 0 and step < config.warmup_steps:
-        return peak * float(step + 1) / float(config.warmup_steps)
+        return peak * (step + 1) / config.warmup_steps
 
-    decay_steps = max(1, int(config.max_steps) - int(config.warmup_steps))
+    decay_steps = max(
+        1,
+        int(config.max_steps) - int(config.warmup_steps),
+    )
+
     elapsed = min(
         max(0, step - int(config.warmup_steps)),
         decay_steps,
     )
+
     ratio = elapsed / decay_steps
     coefficient = 0.5 * (1.0 + math.cos(math.pi * ratio))
+
     return floor + coefficient * (peak - floor)
 
 
-# ---------------------------------------------------------------------------
-# Sequential uint16 dataset
-# ---------------------------------------------------------------------------
+# ============================================================
+# SEQUENTIAL UINT16 DATASET
+# ============================================================
 
 class SequentialTokenDataset:
-    """
-    Reads the repository's uint16 token files without loading the whole file
-    into RAM. Each batch contains contiguous, non-overlapping training windows.
-    """
 
     def __init__(self, path: Path, block_size: int):
         self.path = Path(path)
+
         if not self.path.is_file():
             raise FileNotFoundError(f"Dataset not found: {self.path}")
 
-        if self.path.stat().st_size % np.dtype(np.uint16).itemsize:
+        if self.path.stat().st_size % 2:
             raise ValueError(
-                f"{self.path} size is not divisible by 2; "
-                "the expected dataset format is uint16."
+                f"{self.path} is not a valid uint16 dataset."
             )
 
-        self.data = np.memmap(self.path, dtype=np.uint16, mode="r")
+        self.data = np.memmap(
+            self.path,
+            dtype=np.uint16,
+            mode="r",
+        )
+
         self.length = int(self.data.size)
         self.block_size = int(block_size)
         self.stride = self.block_size + 1
 
         if self.length <= self.stride:
             raise ValueError(
-                f"{self.path} has {self.length} tokens; "
-                f"need more than block_size + 1 = {self.stride}."
+                f"Dataset too small: {self.length} tokens."
             )
 
-        # Last legal starting position for a complete window.
         self.last_start = self.length - self.stride
 
-    def batch(
-        self,
-        batch_size: int,
-        cursor: int,
-        device: torch.device,
-    ):
+    def batch(self, batch_size, cursor, device):
         batch_size = int(batch_size)
+
         cursor = int(cursor) % (self.last_start + 1)
 
-        starts = cursor + np.arange(batch_size, dtype=np.int64) * self.stride
+        starts = (
+            cursor
+            + np.arange(batch_size, dtype=np.int64) * self.stride
+        )
+
         starts %= self.last_start + 1
 
         offsets = np.arange(self.stride, dtype=np.int64)
+
         positions = starts[:, None] + offsets[None, :]
-        # Modulo is a final safety guard; starts are chosen so normal windows
-        # do not cross the end of the file.
         positions %= self.length
 
-        tokens = np.asarray(self.data[positions], dtype=np.int64)
+        tokens = np.asarray(
+            self.data[positions],
+            dtype=np.int64,
+        )
+
         tokens = torch.from_numpy(tokens)
 
-        x = tokens[:, :-1].contiguous().to(device=device, dtype=torch.long)
-        y = tokens[:, 1:].contiguous().to(device=device, dtype=torch.long)
-
-        next_cursor = int(
-            (cursor + batch_size * self.stride) % (self.last_start + 1)
+        x = tokens[:, :-1].contiguous().to(
+            device=device,
+            dtype=torch.long,
         )
-        return x, y, next_cursor
 
-    def prompt(self, start: int, length: int) -> list[int]:
-        length = max(1, min(int(length), self.length - 1))
+        y = tokens[:, 1:].contiguous().to(
+            device=device,
+            dtype=torch.long,
+        )
+
+        next_cursor = (
+            cursor + batch_size * self.stride
+        ) % (self.last_start + 1)
+
+        return x, y, int(next_cursor)
+
+    def prompt(self, start: int, length: int):
+        length = max(
+            1,
+            min(int(length), self.length - 1),
+        )
+
         start = int(start) % self.length
-        positions = (start + np.arange(length, dtype=np.int64)) % self.length
-        return np.asarray(self.data[positions], dtype=np.int64).tolist()
+
+        positions = (
+            start + np.arange(length, dtype=np.int64)
+        ) % self.length
+
+        return np.asarray(
+            self.data[positions],
+            dtype=np.int64,
+        ).tolist()
 
 
-# ---------------------------------------------------------------------------
-# Losses, evaluation, and MoE reporting
-# ---------------------------------------------------------------------------
+# ============================================================
+# LOSS REPORTING
+# ============================================================
 
-def mean_loss_dict(rows: list[dict[str, float]], mtp_heads: int):
+def mean_loss_dict(rows, mtp_heads):
     if not rows:
-        return {"total": float("nan"), "main": float("nan"), "mtp": []}
+        return {
+            "total": float("nan"),
+            "main": float("nan"),
+            "mtp": [],
+        }
 
     result = {
-        "total": sum(row["total"] for row in rows) / len(rows),
-        "main": sum(row["main"] for row in rows) / len(rows),
+        "total": sum(r["total"] for r in rows) / len(rows),
+        "main": sum(r["main"] for r in rows) / len(rows),
         "mtp": [],
     }
+
     for head in range(mtp_heads):
         key = f"mtp{head + 1}"
+
         result["mtp"].append(
-            sum(row[key] for row in rows) / len(rows)
+            sum(r[key] for r in rows) / len(rows)
         )
+
+    return result
+
+
+def format_losses(prefix, losses, mtp_heads):
+    result = (
+        f"{prefix} total={losses['total']:.4f} "
+        f"main={losses['main']:.4f}"
+    )
+
+    for i in range(mtp_heads):
+        result += f" mtp{i + 1}={losses['mtp'][i]:.4f}"
+
     return result
 
 
@@ -241,7 +299,11 @@ def evaluate(
                 device,
             )
 
-            with autocast_context(device, amp_dtype, amp_enabled):
+            with autocast_context(
+                device,
+                amp_dtype,
+                amp_enabled,
+            ):
                 _, loss, details = model(
                     x,
                     y,
@@ -250,32 +312,47 @@ def evaluate(
 
             row = {
                 "total": float(loss.detach().float().item()),
-                "main": float(details["main"].detach().float().item()),
+                "main": float(
+                    details["main"].detach().float().item()
+                ),
             }
+
             for i, value in enumerate(details["mtp"]):
-                row[f"mtp{i + 1}"] = float(value.detach().float().item())
+                row[f"mtp{i + 1}"] = float(
+                    value.detach().float().item()
+                )
+
             rows.append(row)
+
     finally:
         model.train(was_training)
 
-    return mean_loss_dict(rows, int(config.mtp_num_heads)), current_cursor
+    return (
+        mean_loss_dict(rows, int(config.mtp_num_heads)),
+        current_cursor,
+    )
 
+
+# ============================================================
+# MOE ROUTING REPORTING
+# ============================================================
 
 def collect_router_window(model, window):
-    """
-    Snapshot counts before update_router_bias() clears each MoE's counters.
-    Counts are accumulated across all gradient-accumulation microbatches.
-    """
     stats = model.get_router_stats()
-    for layer_name, counts in stats.items():
-        counts = counts.detach().to(device="cpu", dtype=torch.float64)
-        if layer_name not in window:
-            window[layer_name] = counts.clone()
+
+    for name, counts in stats.items():
+        counts = counts.detach().to(
+            device="cpu",
+            dtype=torch.float64,
+        )
+
+        if name not in window:
+            window[name] = counts.clone()
         else:
-            window[layer_name] += counts
+            window[name] += counts
 
 
-def router_summary(window, num_experts: int) -> str:
+def router_summary(window, num_experts):
     if not window:
         return "MoE=n/a"
 
@@ -285,21 +362,32 @@ def router_summary(window, num_experts: int) -> str:
 
     for counts in window.values():
         total = float(counts.sum().item())
+
         if total <= 0:
             continue
 
         mean = total / max(1, num_experts)
-        std = float(torch.sqrt(torch.mean((counts - mean) ** 2)).item())
+
+        std = float(
+            torch.sqrt(
+                torch.mean((counts - mean) ** 2)
+            ).item()
+        )
+
         cv = std / mean if mean > 0 else 0.0
 
         cvs.append(cv)
-        max_shares.append(float(counts.max().item()) / total)
-        active_fractions.append(float((counts > 0).sum().item()) / num_experts)
+        max_shares.append(
+            float(counts.max().item()) / total
+        )
+
+        active_fractions.append(
+            float((counts > 0).sum().item()) / num_experts
+        )
 
     if not cvs:
         return "MoE=no assignments"
 
-    # CV=0 means perfectly even; larger values mean more uneven routing.
     mean_cv = sum(cvs) / len(cvs)
     worst_cv = max(cvs)
     max_share = max(max_shares)
@@ -313,24 +401,461 @@ def router_summary(window, num_experts: int) -> str:
         label = "uneven"
 
     return (
-        f"MoE={label} CV(avg/worst)={mean_cv:.2f}/{worst_cv:.2f} "
-        f"peak={100.0 * max_share:.1f}% "
-        f"active={100.0 * active:.0f}%"
+        f"MoE={label} "
+        f"CV(avg/worst)={mean_cv:.2f}/{worst_cv:.2f} "
+        f"peak={100 * max_share:.1f}% "
+        f"active={100 * active:.0f}%"
     )
 
 
-def format_losses(prefix: str, losses: dict, mtp_heads: int) -> str:
-    text = (
-        f"{prefix} total={losses['total']:.4f} "
-        f"main={losses['main']:.4f}"
+# ============================================================
+# CHECKPOINTING
+# ============================================================
+
+def checkpoint_name(config, step):
+    family = safe_filename(config.model_family)
+    name = safe_filename(config.model_name)
+
+    return f"{family}_{name}_{int(step):07d}.pt"
+
+
+def rng_state():
+    state = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+    }
+
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+
+    return state
+
+
+def restore_rng_state(state):
+    if not state:
+        return
+
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+
+    if torch.cuda.is_available() and "cuda" in state:
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def save_checkpoint(
+    path,
+    model,
+    optimizer,
+    scaler,
+    step,
+    train_cursor,
+    val_cursor,
+    best_val,
+    config,
+):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    checkpoint = {
+        "format_version": 1,
+        "step": int(step),
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scaler": scaler.state_dict(),
+        "train_cursor": int(train_cursor),
+        "val_cursor": int(val_cursor),
+        "best_val_loss": float(best_val),
+        "config": config_to_dict(config),
+        "rng": rng_state(),
+    }
+
+    temporary = path.with_name(path.name + ".tmp")
+
+    torch.save(checkpoint, temporary)
+    os.replace(temporary, path)
+
+    print(
+        f"[SAVE] {path} | step={step:,}",
+        flush=True,
     )
-    for i in range(mtp_heads):
-        text += f" mtp{i + 1}={losses['mtp'][i]:.4f}"
-    return text
 
 
-# ---------------------------------------------------------------------------
-# Checkpointing and exact resume state
+def load_checkpoint(
+    path,
+    model,
+    optimizer,
+    scaler,
+    device,
+):
+    path = Path(path)
+
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Resume checkpoint not found: {path}"
+        )
+
+    try:
+        checkpoint = torch.load(
+            path,
+            map_location=device,
+            weights_only=False,
+        )
+    except TypeError:
+        checkpoint = torch.load(
+            path,
+            map_location=device,
+        )
+
+    required = {
+        "step",
+        "model",
+        "optimizer",
+        "train_cursor",
+        "val_cursor",
+        "config",
+        "rng",
+    }
+
+    missing = required.difference(checkpoint)
+
+    if missing:
+        raise RuntimeError(
+            f"Incomplete checkpoint. Missing: {sorted(missing)}"
+        )
+
+    model.load_state_dict(
+        checkpoint["model"],
+        strict=True,
+    )
+
+    optimizer.load_state_dict(checkpoint["optimizer"])
+
+    if "scaler" in checkpoint:
+        scaler.load_state_dict(checkpoint["scaler"])
+
+    restore_rng_state(checkpoint["rng"])
+
+    return (
+        int(checkpoint["step"]),
+        int(checkpoint["train_cursor"]),
+        int(checkpoint["val_cursor"]),
+        float(checkpoint.get("best_val_loss", float("inf"))),
+        checkpoint.get("config", {}),
+    )
+
+
+# ============================================================
+# GENERATION
+# ============================================================
+
+def sample_token(logits, temperature=0.8, top_k=40):
+    if temperature <= 0:
+        raise ValueError("Temperature must be positive.")
+
+    logits = logits.float() / temperature
+
+    if top_k is not None and int(top_k) > 0:
+        k = min(int(top_k), logits.size(-1))
+
+        threshold = torch.topk(
+            logits,
+            k,
+            dim=-1,
+        ).values[:, -1:]
+
+        logits = logits.masked_fill(
+            logits < threshold,
+            float("-inf"),
+        )
+
+    probabilities = F.softmax(logits, dim=-1)
+
+    return torch.multinomial(
+        probabilities,
+        num_samples=1,
+    )
+
+
+@torch.no_grad()
+def generate_sample(
+    model,
+    prompt_ids,
+    max_new_tokens,
+    config,
+    device,
+    amp_dtype,
+    amp_enabled,
+    temperature=0.8,
+    top_k=40,
+):
+    """
+    Generate using one main prediction and one MTP1 prediction.
+
+    Statistics are measured independently for this sequence.
+
+    main_forward:
+        Calls through the main Transformer.
+
+    mtp_forward:
+        Calls through the MTP Transformer block.
+
+    total_forward:
+        main_forward + mtp_forward.
+    """
+
+    was_training = model.training
+    model.eval()
+
+    idx = torch.tensor(
+        [prompt_ids],
+        dtype=torch.long,
+        device=device,
+    )
+
+    mtp_enabled = (
+        model.mtp is not None
+        and int(config.mtp_num_heads) == 1
+    )
+
+    stats = {
+        "main_forward": 0,
+        "mtp_forward": 0,
+        "mtp_tokens": 0,
+        "main_tokens": 0,
+        "generated_tokens": 0,
+        "seconds": 0.0,
+        "tokens_per_second": 0.0,
+    }
+
+    cuda_sync(device)
+    start_time = time.perf_counter()
+
+    try:
+        generated = 0
+
+        while generated < int(max_new_tokens):
+            context = idx[:, -int(config.block_size):]
+
+            # ----------------------------------------------
+            # Main model prediction
+            # ----------------------------------------------
+
+            with autocast_context(
+                device,
+                amp_dtype,
+                amp_enabled,
+            ):
+                logits, _ = model(context)
+
+            stats["main_forward"] += 1
+
+            first = sample_token(
+                logits[:, -1, :],
+                temperature,
+                top_k,
+            )
+
+            idx = torch.cat(
+                (idx, first),
+                dim=1,
+            )
+
+            generated += 1
+            stats["main_tokens"] += 1
+
+            # No MTP, or no room for another generated token.
+            if not mtp_enabled or generated >= int(max_new_tokens):
+                continue
+
+            # ----------------------------------------------
+            # Recompute main hidden states with first token
+            # ----------------------------------------------
+
+            extended = torch.cat(
+                (context, first),
+                dim=1,
+            )
+
+            extended = extended[:, -int(config.block_size):]
+
+            with autocast_context(
+                device,
+                amp_dtype,
+                amp_enabled,
+            ):
+                hidden = model.token_embedding(extended)
+
+                for block in model.blocks:
+                    hidden = block(hidden)
+
+                hidden = model.final_norm(hidden)
+
+            stats["main_forward"] += 1
+
+            # MTP uses tokens[:, 1:-1].
+            # The dummy is only a trailing shape placeholder.
+            dummy = torch.zeros(
+                (extended.size(0), 1),
+                dtype=torch.long,
+                device=device,
+            )
+
+            mtp_tokens = torch.cat(
+                (extended, dummy),
+                dim=1,
+            )
+
+            # ----------------------------------------------
+            # MTP1 prediction
+            # ----------------------------------------------
+
+            with autocast_context(
+                device,
+                amp_dtype,
+                amp_enabled,
+            ):
+                mtp_logits = model.mtp(
+                    tokens=mtp_tokens,
+                    main_hidden=hidden,
+                    embedding=model.token_embedding,
+                    lm_head=model.lm_head,
+                )
+
+            stats["mtp_forward"] += 1
+
+            # Current SequentialMTP returns a single tensor:
+            # [batch, sequence, vocabulary].
+            second_logits = mtp_logits[:, -1, :]
+
+            second = sample_token(
+                second_logits,
+                temperature,
+                top_k,
+            )
+
+            idx = torch.cat(
+                (idx, second),
+                dim=1,
+            )
+
+            generated += 1
+            stats["mtp_tokens"] += 1
+
+    finally:
+        cuda_sync(device)
+
+        stats["seconds"] = (
+            time.perf_counter() - start_time
+        )
+
+        stats["generated_tokens"] = generated
+
+        stats["tokens_per_second"] = (
+            generated / max(stats["seconds"], 1e-9)
+        )
+
+        model.train(was_training)
+
+    stats["total_forward"] = (
+        stats["main_forward"] + stats["mtp_forward"]
+    )
+
+    return idx[0].tolist(), stats
+
+
+@torch.no_grad()
+def print_samples(
+    model,
+    tokenizer,
+    train_data,
+    val_data,
+    train_cursor,
+    val_cursor,
+    config,
+    device,
+    amp_dtype,
+    amp_enabled,
+):
+    was_training = model.training
+    model.eval()
+
+    prompt_len = max(
+        1,
+        int(config.seed_text_max_tokens),
+    )
+
+    max_new = max(
+        0,
+        int(config.max_tokens),
+    )
+
+    print("\n" + "=" * 96)
+    print(
+        f"SAMPLES | MTP enabled={model.mtp is not None} "
+        f"| MTP heads={config.mtp_num_heads} "
+        f"| prompt={prompt_len} tokens "
+        f"| maximum new tokens={max_new}"
+    )
+    print("=" * 96)
+
+    # Sampling must not change the RNG state used by training.
+    saved_rng = rng_state()
+
+    try:
+        for label, dataset, cursor, count in (
+            (
+                "TRAIN",
+                train_data,
+                train_cursor,
+                int(config.train_samples),
+            ),
+            (
+                "VAL",
+                val_data,
+                val_cursor,
+                int(config.val_samples),
+            ),
+        ):
+            for sample_index in range(max(0, count)):
+                start = (
+                    cursor
+                    + sample_index * max(1, prompt_len * 31)
+                ) % dataset.length
+
+                prompt = dataset.prompt(
+                    start,
+                    prompt_len,
+                )
+
+                output, stats = generate_sample(
+                    model=model,
+                    prompt_ids=prompt,
+                    max_new_tokens=max_new,
+                    config=config,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    amp_enabled=amp_enabled,
+                )
+
+                prompt_text = tokenizer.decode(
+                    prompt,
+                    skip_special_tokens=True,
+                )
+
+                generated_text = tokenizer.decode(
+                    output[len(prompt):],
+                    skip_special_tokens=True,
+                )
+
+                print(f"[{label} {sample_index + 1}]")
+                print(f"  prompt:    {prompt_text!r}")
+                print(f"  generated: {generated_text!r}")
+
+                print(
+                    f"  time={stats['seconds']:.3f}s "
+                    f"| state
 # ---------------------------------------------------------------------------
 
 def checkpoint_name(config: ModelConfig, step: int) -> str:
