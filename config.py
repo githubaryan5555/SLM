@@ -24,8 +24,8 @@ class ModelConfig:
     block_size: int = 2048
 
     # Transformer dimensions
-    n_layer: int = 6
-    n_embd: int = 768
+    n_layer: int = 8
+    n_embd: int = 1024
     n_head: int = 8
     n_kv_head: int = 2
 
@@ -47,9 +47,9 @@ class ModelConfig:
     # MoE
     num_experts: int = 8
     top_k: int = 2
-    expert_intermediate_size: int = 1536
+    expert_intermediate_size: int = 2048
     use_shared_expert: bool = True
-    shared_expert_intermediate_size: int = 2048
+    shared_expert_intermediate_size: int = 2048*1.5
 
     # Router
     router_scoring_func: str = "sqrtsoftplus"
@@ -60,7 +60,7 @@ class ModelConfig:
     # Multi-Token Prediction
     mtp_num_heads: int = 1
     mtp_loss_weight: float = 0.3
-    mtp_intermediate_size: int = 2048
+    mtp_intermediate_size: int = 2048*4
 
     # ============================================================
     # TRAIN VARIABLES
