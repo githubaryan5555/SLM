@@ -32,7 +32,7 @@ class ModelConfig:
     # Attention / RoPE
     rope_base: float = 10000.0
     rope_scaling_factor: float = 1.0
-    rope_original_max_seq_len: int = 1024
+    rope_original_max_seq_len: int = 2048
     rope_beta_fast: int = 32
     rope_beta_slow: int = 1
 
