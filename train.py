@@ -290,11 +290,19 @@ def get_rng_state():
 def restore_rng(state):
     if not state:
         return
+
     random.setstate(state["python"])
     np.random.set_state(state["numpy"])
-    torch.set_rng_state(state["torch"])
+
+    # CPU RNG state must remain a CPU ByteTensor.
+    torch.set_rng_state(state["torch"].cpu())
+
+    # CUDA RNG states must also be supplied as CPU ByteTensors.
     if torch.cuda.is_available() and "cuda" in state:
-        torch.cuda.set_rng_state_all(state["cuda"])
+        cuda_states = [rng_state.cpu() for rng_state in state["cuda"]]
+        torch.cuda.set_rng_state_all(cuda_states)
+
+
 
 
 def save_checkpoint(
