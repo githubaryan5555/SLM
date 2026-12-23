@@ -23,24 +23,15 @@ except ImportError:
 
 
 class TransformerBlock(nn.Module):
+class TransformerBlock(nn.Module):
     """
-    One Transformer block.
+    Transformer block with either MoE or dense SwiGLU FFN.
 
-    Architecture:
-        Input
-          |
-        Causal GQA + SDPA Attention
-          |
-        Residual + RMSNorm
-          |
-        Routed SwiGLU MoE
-          |
-        Residual + RMSNorm
-          |
-        Output
+    Main model: MoE
+    MTP block: Dense SwiGLU
     """
 
-    def __init__(self, config):
+    def __init__(self, config, use_moe=True):
         super().__init__()
 
         head_dim = config.n_embd // config.n_head
@@ -63,18 +54,27 @@ class TransformerBlock(nn.Module):
             bias=config.bias,
         )
 
-        self.moe = MixtureOfExperts(
-            hidden_size=config.n_embd,
-            intermediate_size=config.expert_intermediate_size,
-            num_experts=config.num_experts,
-            top_k=config.top_k,
-            scoring_func=config.router_scoring_func,
-            routed_scaling_factor=config.routed_scaling_factor,
-            shared_expert=config.use_shared_expert,
-            shared_intermediate_size=config.shared_expert_intermediate_size,
-            use_expert_bias=config.use_expert_bias,
-            bias_update_rate=config.router_bias_update_rate,
-        )
+        self.use_moe = use_moe
+
+        if self.use_moe:
+            self.moe = MixtureOfExperts(
+                hidden_size=config.n_embd,
+                intermediate_size=config.expert_intermediate_size,
+                num_experts=config.num_experts,
+                top_k=config.top_k,
+                scoring_func=config.router_scoring_func,
+                routed_scaling_factor=config.routed_scaling_factor,
+                shared_expert=config.use_shared_expert,
+                shared_intermediate_size=config.shared_expert_intermediate_size,
+                use_expert_bias=config.use_expert_bias,
+                bias_update_rate=config.router_bias_update_rate,
+            )
+        else:
+            self.dense_mlp = SwiGLU(
+                dim=config.n_embd,
+                hidden_dim=config.mtp_intermediate_size,
+                bias=config.bias,
+            )
 
         self.attn_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
         self.moe_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
@@ -82,15 +82,15 @@ class TransformerBlock(nn.Module):
     def forward(self, x):
         x = self.attn_norm(x + self.attn(x))
 
-        x = self.moe_norm(
-            x + self.moe(
+        if self.use_moe:
+            ffn_output = self.moe(
                 x,
                 track_router_stats=self.training,
             )
-        )
-
+        else:
+            ffn_output = self.dense_mlp(x)
+        x = self.moe_norm(x + ffn_output)
         return x
-
 
 class SLM(nn.Module):
     """
@@ -164,7 +164,7 @@ class SLM(nn.Module):
         if config.mtp_num_heads == 1:
             self.mtp = SequentialMTP(
                 dim=config.n_embd,
-                block_factory=lambda: TransformerBlock(config),
+                block_factory=lambda: TransformerBlock(config, use_moe=False),
                 eps=config.rmsnorm_eps,
             )
 
@@ -434,8 +434,8 @@ class SLM(nn.Module):
         for block in self.blocks:
             counts.append(block.moe.update_router_bias())
 
-        if self.mtp is not None:
-            counts.append(self.mtp.block.moe.update_router_bias())
+        #if self.mtp is not None:
+            #counts.append(self.mtp.block.moe.update_router_bias())
 
         return counts
 
@@ -446,8 +446,8 @@ class SLM(nn.Module):
         for block in self.blocks:
             block.moe.reset_router_stats()
 
-        if self.mtp is not None:
-            self.mtp.block.moe.reset_router_stats()
+       # if self.mtp is not None:
+           # self.mtp.block.moe.reset_router_stats()
 
     @torch.no_grad()
     def get_router_stats(self):
@@ -458,8 +458,8 @@ class SLM(nn.Module):
             for i, block in enumerate(self.blocks)
         }
 
-        if self.mtp is not None:
-            stats["mtp_0"] = self.mtp.block.moe.get_router_stats()
+        #if self.mtp is not None:
+           # stats["mtp_0"] = self.mtp.block.moe.get_router_stats()
 
         return stats
 
