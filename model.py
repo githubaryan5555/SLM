@@ -22,7 +22,7 @@ except ImportError:
     from components.swiglu import SwiGLU
 
 
-class TransformerBlock(nn.Module):
+
 class TransformerBlock(nn.Module):
     """
     Transformer block with either MoE or dense SwiGLU FFN.
