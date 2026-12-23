@@ -79,18 +79,32 @@ class TransformerBlock(nn.Module):
         self.attn_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
         self.moe_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
 
-    def forward(self, x):
-        x = self.attn_norm(x + self.attn(x))
 
+
+    
+    def forward(self, x):
+
+        # Normalize original input ONCE.
+        h = self.attn_norm(x)
+
+        # Attention branch.
+        attn_output = self.attn(h)
+
+        # FFN branch: same normalized input.
         if self.use_moe:
             ffn_output = self.moe(
-                x,
+                h,
                 track_router_stats=self.training,
             )
         else:
-            ffn_output = self.dense_mlp(x)
-        x = self.moe_norm(x + ffn_output)
-        return x
+            ffn_output = self.dense_mlp(h)
+
+        # Parallel residual combination.
+        return x + attn_output + ffn_output
+
+
+
+
 
 class SLM(nn.Module):
     """
