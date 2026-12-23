@@ -10,6 +10,8 @@ try:
     from .components.mtp import SequentialMTP, mtp_training_loss
     from .components.rmsnorm import RMSNorm
     from .components.rope import RoPE
+    from .components.swiglu import SwiGLU
+    
 except ImportError:
     from config import ModelConfig
     from components.attention import CausalSelfAttention
@@ -17,6 +19,7 @@ except ImportError:
     from components.mtp import SequentialMTP, mtp_training_loss
     from components.rmsnorm import RMSNorm
     from components.rope import RoPE
+    from components.swiglu import SwiGLU
 
 
 class TransformerBlock(nn.Module):
