@@ -60,7 +60,7 @@ class ModelConfig:
     # Multi-Token Prediction
     mtp_num_heads: int = 1
     mtp_loss_weight: float = 0.3
-    mtp_intermediate_size: int = 2048
+    mtp_intermediate_size: int = 1024
 
     # ============================================================
     # TRAIN VARIABLES
