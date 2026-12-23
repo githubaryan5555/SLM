@@ -47,9 +47,9 @@ class ModelConfig:
     # MoE
     num_experts: int = 8
     top_k: int = 2
-    expert_intermediate_size: int = 1024
+    expert_intermediate_size: int = 1536
     use_shared_expert: bool = True
-    shared_expert_intermediate_size: int = 2048
+    shared_expert_intermediate_size: int = 2304
 
     # Router
     router_scoring_func: str = "sqrtsoftplus"
