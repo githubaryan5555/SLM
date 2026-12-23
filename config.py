@@ -47,9 +47,9 @@ class ModelConfig:
     # MoE
     num_experts: int = 8
     top_k: int = 2
-    expert_intermediate_size: int = 3072
+    expert_intermediate_size: int = 2048
     use_shared_expert: bool = True
-    shared_expert_intermediate_size: int = 4096
+    shared_expert_intermediate_size: int = 3072
 
     # Router
     router_scoring_func: str = "sqrtsoftplus"
@@ -60,7 +60,7 @@ class ModelConfig:
     # Multi-Token Prediction
     mtp_num_heads: int = 1
     mtp_loss_weight: float = 0.3
-    mtp_intermediate_size: int = 4096
+    mtp_intermediate_size: int = 2048
 
     # ============================================================
     # TRAIN VARIABLES
