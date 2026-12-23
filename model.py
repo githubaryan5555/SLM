@@ -77,7 +77,6 @@ class TransformerBlock(nn.Module):
             )
 
         self.attn_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
-        self.moe_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
 
 
 
