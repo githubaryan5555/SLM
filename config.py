@@ -25,7 +25,7 @@ class ModelConfig:
 
     # Transformer dimensions
     n_layer: int = 8
-    n_embd: int = 1024
+    n_embd: int = 768
     n_head: int = 8
     n_kv_head: int = 2
 
@@ -47,9 +47,9 @@ class ModelConfig:
     # MoE
     num_experts: int = 8
     top_k: int = 2
-    expert_intermediate_size: int = 2048
+    expert_intermediate_size: int = 1536
     use_shared_expert: bool = True
-    shared_expert_intermediate_size: int = 3072
+    shared_expert_intermediate_size: int = 2048
 
     # Router
     router_scoring_func: str = "sqrtsoftplus"
