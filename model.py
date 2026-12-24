@@ -52,6 +52,20 @@ class TransformerBlock(nn.Module):
             rope=rope,
             dropout=config.dropout,
             bias=config.bias,
+
+            
+            resformer_value_weight=config.resformer_value_weight,
+            if not isinstance(resformer_value_weight, (int, float)):
+                raise TypeError(
+                    "resformer_value_weight must be numeric."
+                )
+
+            if not 0.0 <= resformer_value_weight <= 1.0:
+                raise ValueError(
+                    "resformer_value_weight must be between 0 and 1."
+                )
+
+        
         )
 
         self.use_moe = use_moe
@@ -79,8 +93,25 @@ class TransformerBlock(nn.Module):
         self.attn_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
         self.moe_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
 
-    def forward(self, x):
-        x = self.attn_norm(x + self.attn(x))
+    def forward(
+        self,
+        x,
+        value_residual=None,
+        return_value=False,
+    ):
+
+        if return_value:
+            attn_output, current_value = self.attn(
+                x,
+                return_value=True,
+            )
+        else:
+            attn_output = self.attn(
+                x,
+                value_residual=value_residual,
+            )
+
+        x = self.attn_norm(x + attn_output)
 
         if self.use_moe:
             ffn_output = self.moe(
@@ -89,7 +120,12 @@ class TransformerBlock(nn.Module):
             )
         else:
             ffn_output = self.dense_mlp(x)
+
         x = self.moe_norm(x + ffn_output)
+
+        if return_value:
+            return x, current_value
+
         return x
 
 class SLM(nn.Module):
@@ -168,25 +204,43 @@ class SLM(nn.Module):
                 eps=config.rmsnorm_eps,
             )
 
-    def _main_forward(self, idx):
-        """
-        Return main-model logits and final hidden states.
 
-        idx:    [B, T]
-        logits: [B, T, vocab_size]
-        hidden: [B, T, n_embd]
-        """
+    
+    def _main_forward(self, idx):
 
         x = self.token_embedding(idx)
 
-        for block in self.blocks:
-            x = block(x)
+        first_value = None
+
+        sparse_layers = self.config.sparse_resformer_layers
+
+        for layer_idx, block in enumerate(self.blocks):
+
+            if layer_idx == 0:
+
+                x, first_value = block(
+                    x,
+                    return_value=True,
+                )
+
+            elif layer_idx in sparse_layers:
+
+                x = block(
+                    x,
+                    value_residual=first_value,
+                )
+
+            else:
+
+                x = block(x)
 
         hidden = self.final_norm(x)
         logits = self.lm_head(hidden)
 
         return logits, hidden
 
+        
+        
     def forward(
         self,
         idx,
