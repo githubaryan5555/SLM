@@ -635,18 +635,12 @@ def main():
     scaler = torch.cuda.amp.GradScaler(enabled=scaler_enabled)
 
     train_forward = model
-
     if config.compile:
         if not hasattr(torch, "compile"):
             raise RuntimeError("torch.compile is unavailable")
-
-        print(
-            "[COMPILE] Compiling model. "
-            "Tensorized Engram will execute eagerly."
-        )
-
+        print("[COMPILE] Compiling training forward; first step may be slower")
         train_forward = torch.compile(model)
-    
+
     start_step = 0
     train_cursor = 0
     val_cursor = 0
