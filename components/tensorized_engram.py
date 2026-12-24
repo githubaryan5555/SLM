@@ -1,5 +1,10 @@
 import torch
 import torch.nn as nn
+try:
+    disable_compile = torch.compiler.disable
+except AttributeError:
+    disable_compile = torch._dynamo.disable
+
 
 
 class _CPUParameterStore(nn.Module):
