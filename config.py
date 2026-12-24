@@ -36,12 +36,6 @@ class ModelConfig:
     rope_beta_fast: int = 32
     rope_beta_slow: int = 1
 
-
-    sas_enabled: bool = True
-    sas_first_layer_trainable_v: bool = True
-    sas_shaped_attention: bool = True
-
-
     # Normalization
     rmsnorm_eps: float = 1e-6
 
