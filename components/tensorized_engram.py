@@ -234,6 +234,7 @@ class TensorizedEngram(nn.Module):
 
         return composed * valid.view(1, seq_len, 1)
 
+    @disable_compile
     def forward(self, token_ids, hidden_states):
 
         if token_ids.ndim != 2:
