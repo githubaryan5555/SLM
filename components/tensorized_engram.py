@@ -78,7 +78,7 @@ class TensorizedEngram(nn.Module):
         # --------------------------------------------------
 
         factor_shape = (
-            self.num_orders,
+            self.max_orders,
             self.table_size,
             self.rank,
         )
@@ -133,12 +133,12 @@ class TensorizedEngram(nn.Module):
         # Fixed deterministic hash constants.
         self.hash_multipliers = tuple(
             104729 + i * 13007
-            for i in range(self.num_orders)
+            for i in range(self.max_orders)
         )
 
         self.hash_offsets = tuple(
             15485863 + i * 32452843
-            for i in range(self.num_orders)
+            for i in range(self.max_orders)
         )
 
     @property
