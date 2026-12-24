@@ -11,7 +11,7 @@ try:
     from .components.rmsnorm import RMSNorm
     from .components.rope import RoPE
     from .components.squaredrelu import SquaredReLU
-
+    
 except ImportError:
     from config import ModelConfig
     from components.attention import CausalSelfAttention
@@ -22,31 +22,16 @@ except ImportError:
     from components.squaredrelu import SquaredReLU
 
 
+
 class TransformerBlock(nn.Module):
     """
-    Transformer block with standard attention or SAS.
+    Transformer block with either MoE or dense SwiGLU FFN.
 
-    Main model:
-        MoE FFN
-
-    MTP block:
-        Dense SquaredReLU FFN
-
-    Standard mode:
-        Original attention residual and FFN residual.
-
-    SAS mode:
-        No attention residual.
-        Scaled FFN residual.
+    Main model: MoE
+    MTP block: Dense SwiGLU
     """
 
-    def __init__(
-        self,
-        config,
-        use_moe=True,
-        layer_idx=0,
-        use_sas=None,
-    ):
+    def __init__(self, config, use_moe=True):
         super().__init__()
 
         head_dim = config.n_embd // config.n_head
@@ -60,10 +45,6 @@ class TransformerBlock(nn.Module):
             beta_slow=config.rope_beta_slow,
         )
 
-        self.sas_enabled = (
-            config.sas_enabled if use_sas is None else use_sas
-        )
-
         self.attn = CausalSelfAttention(
             n_embd=config.n_embd,
             n_head=config.n_head,
@@ -71,11 +52,6 @@ class TransformerBlock(nn.Module):
             rope=rope,
             dropout=config.dropout,
             bias=config.bias,
-            sas_enabled=self.sas_enabled,
-            sas_first_layer_trainable_v=(
-                config.sas_first_layer_trainable_v and layer_idx == 0
-            ),
-            sas_shaped_attention=config.sas_shaped_attention,
         )
 
         self.use_moe = use_moe
@@ -100,57 +76,10 @@ class TransformerBlock(nn.Module):
                 bias=config.bias,
             )
 
-        self.attn_norm = RMSNorm(
-            config.n_embd,
-            config.rmsnorm_eps,
-        )
-        self.moe_norm = RMSNorm(
-            config.n_embd,
-            config.rmsnorm_eps,
-        )
-
-        if self.sas_enabled:
-            # Paper-style downscaled FFN residual.
-            self.beta_ff = nn.Parameter(
-                torch.tensor(
-                    0.4 * (config.n_layer ** -0.5),
-                    dtype=torch.float32,
-                )
-            )
-        else:
-            self.register_parameter("beta_ff", None)
+        self.attn_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
+        self.moe_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
 
     def forward(self, x):
-
-        # ----------------------------------------------------
-        # Simplified Attention block
-        # ----------------------------------------------------
-
-        if self.sas_enabled:
-            # No attention residual:
-            # h = SAS(Norm(x))
-            h = self.attn(self.attn_norm(x))
-
-            # FFN/MoE branch.
-            normalized_h = self.moe_norm(h)
-
-            if self.use_moe:
-                ffn_output = self.moe(
-                    normalized_h,
-                    track_router_stats=self.training,
-                )
-            else:
-                ffn_output = self.dense_mlp(normalized_h)
-
-            # Keep only the scaled FFN residual.
-            x = h + self.beta_ff.to(dtype=h.dtype) * ffn_output
-
-            return x
-
-        # ----------------------------------------------------
-        # Original Transformer block
-        # ----------------------------------------------------
-
         x = self.attn_norm(x + self.attn(x))
 
         if self.use_moe:
@@ -160,11 +89,8 @@ class TransformerBlock(nn.Module):
             )
         else:
             ffn_output = self.dense_mlp(x)
-
         x = self.moe_norm(x + ffn_output)
-
         return x
-
 
 class SLM(nn.Module):
     """
@@ -214,14 +140,9 @@ class SLM(nn.Module):
             std=0.02,
         )
 
-        # Pass the layer index so only layer 0 can have
-        # the optional trainable SAS V projection.
         self.blocks = nn.ModuleList([
-            TransformerBlock(
-                config,
-                layer_idx=i,
-            )
-            for i in range(config.n_layer)
+            TransformerBlock(config)
+            for _ in range(config.n_layer)
         ])
 
         self.final_norm = RMSNorm(
@@ -243,16 +164,7 @@ class SLM(nn.Module):
         if config.mtp_num_heads == 1:
             self.mtp = SequentialMTP(
                 dim=config.n_embd,
-
-                # Keep MTP on the original attention path.
-                # This isolates the SAS experiment to the main model.
-                block_factory=lambda: TransformerBlock(
-                    config,
-                    use_moe=False,
-                    layer_idx=0,
-                    use_sas=False,
-                ),
-
+                block_factory=lambda: TransformerBlock(config, use_moe=False),
                 eps=config.rmsnorm_eps,
             )
 
@@ -347,6 +259,7 @@ class SLM(nn.Module):
                     mtp_loss_weight=self.config.mtp_loss_weight,
                 )
 
+                # Keep the existing training.py reporting interface.
                 mtp_losses = [mtp1_loss]
 
         if return_loss_components:
@@ -378,6 +291,9 @@ class SLM(nn.Module):
             1. Main LM predicts one token.
             2. MTP1 predicts the following token.
             3. Both tokens are appended.
+
+        MTP1 is used only when another generated token
+        is still permitted by max_new_tokens.
         """
 
         if idx.ndim != 2:
@@ -397,11 +313,15 @@ class SLM(nn.Module):
 
             while generated < max_new_tokens:
 
+                # Keep the main-model context within block_size.
                 context = idx[:, -self.config.block_size:]
 
                 logits, _ = self._main_forward(context)
 
-                # Main model prediction.
+                # ------------------------------------------
+                # First token: main model prediction
+                # ------------------------------------------
+
                 next_logits = logits[:, -1, :].float()
                 next_logits = next_logits / temperature
 
@@ -428,10 +348,16 @@ class SLM(nn.Module):
                 idx = torch.cat((idx, main_token), dim=1)
                 generated += 1
 
+                # No MTP, or no remaining generation budget.
                 if self.mtp is None or generated >= max_new_tokens:
                     continue
 
-                # Recompute hidden states for context + sampled token.
+                # ------------------------------------------
+                # Prepare MTP1 input
+                # ------------------------------------------
+
+                # MTP needs main hidden states for the context
+                # containing the newly sampled main token.
                 extended = torch.cat(
                     (context, main_token),
                     dim=1,
@@ -441,7 +367,9 @@ class SLM(nn.Module):
 
                 _, extended_hidden = self._main_forward(extended)
 
-                # Dummy token is a shape placeholder.
+                # The dummy token is only a shape placeholder.
+                # It is never embedded by MTP because MTP uses
+                # tokens[:, 1:-1].
                 dummy = torch.zeros(
                     (extended.size(0), 1),
                     dtype=torch.long,
@@ -452,6 +380,10 @@ class SLM(nn.Module):
                     (extended, dummy),
                     dim=1,
                 )
+
+                # ------------------------------------------
+                # Second token: MTP1 prediction
+                # ------------------------------------------
 
                 mtp_logits = self.mtp(
                     tokens=mtp_tokens,
@@ -502,6 +434,9 @@ class SLM(nn.Module):
         for block in self.blocks:
             counts.append(block.moe.update_router_bias())
 
+        #if self.mtp is not None:
+            #counts.append(self.mtp.block.moe.update_router_bias())
+
         return counts
 
     @torch.no_grad()
@@ -511,14 +446,22 @@ class SLM(nn.Module):
         for block in self.blocks:
             block.moe.reset_router_stats()
 
+       # if self.mtp is not None:
+           # self.mtp.block.moe.reset_router_stats()
+
     @torch.no_grad()
     def get_router_stats(self):
         """Return expert assignment counts for every MoE layer."""
 
-        return {
+        stats = {
             f"layer_{i}": block.moe.get_router_stats()
             for i, block in enumerate(self.blocks)
         }
+
+        #if self.mtp is not None:
+           # stats["mtp_0"] = self.mtp.block.moe.get_router_stats()
+
+        return stats
 
     def parameter_count(self, trainable_only=False):
         """Count model parameters."""
