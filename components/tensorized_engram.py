@@ -1,16 +1,11 @@
-import math
-
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 
 class _CPUParameterStore(nn.Module):
     """
-    Holds trainable parameters in CPU RAM.
-
-    The override prevents model.to("cuda") from moving
-    the factor table to GPU.
+    Keeps factor parameters in CPU RAM even when the parent
+    model is moved to CUDA.
     """
 
     def __init__(self, shape):
@@ -20,26 +15,27 @@ class _CPUParameterStore(nn.Module):
         nn.init.normal_(self.weight, mean=0.0, std=1.0)
 
     def _apply(self, fn, recurse=True):
-        # Intentionally keep this parameter on CPU.
+        # Do not move this parameter when model.to(device) is called.
         return self
 
 
 class TensorizedEngram(nn.Module):
     """
-    CP-style tensorized n-gram memory.
+    CPU-offloaded CP-style tensorized n-gram memory.
 
     Orders:
-        2, 3, ..., max_order
+        2 through max_order.
 
-    Factorization:
-        Each token retrieves a rank-dimensional factor.
-        Factors are multiplied elementwise to compose an n-gram.
+    Factor table:
+        [max_order - 1, table_size, rank]
 
-    CPU offload:
-        Factor tables remain in CPU RAM.
-        Composition occurs on CPU.
-        Only composed rank-dimensional vectors are transferred
-        to the device containing the Transformer hidden states.
+    Each n-gram is represented by elementwise multiplication
+    of its retrieved rank-dimensional token factors.
+
+    CPU offloading:
+        Factor tables, lookup, and composition stay in RAM.
+        Only the combined rank-dimensional representation
+        is transferred to the Transformer device.
     """
 
     def __init__(
@@ -50,7 +46,6 @@ class TensorizedEngram(nn.Module):
         rank=128,
         cpu_offload=True,
         table_size=2048,
-        dropout=0.0,
     ):
         super().__init__()
 
@@ -78,18 +73,10 @@ class TensorizedEngram(nn.Module):
 
         self.num_orders = self.max_order - 1
 
-        # ----------------------------------------------------
-        # CP FACTOR TABLES
-        # ----------------------------------------------------
-        #
-        # Shape:
-        # [max_order - 1, table_size, rank]
-        #
-        # The first dimension identifies the relative
-        # position inside an n-gram.
-        #
-        # Different n-gram orders reuse these factors.
-        #
+        # --------------------------------------------------
+        # FACTOR TABLES
+        # --------------------------------------------------
+
         factor_shape = (
             self.num_orders,
             self.table_size,
@@ -107,35 +94,32 @@ class TensorizedEngram(nn.Module):
             self.factor_table = nn.Parameter(
                 torch.empty(factor_shape)
             )
+
             nn.init.normal_(
                 self.factor_table,
                 mean=0.0,
                 std=1.0,
             )
 
-        # ----------------------------------------------------
-        # ORDER-SPECIFIC OUTPUT PROJECTIONS
-        # ----------------------------------------------------
+        # --------------------------------------------------
+        # OUTPUT PROJECTION
+        # --------------------------------------------------
 
-        self.order_projections = nn.ModuleList([
-            nn.Linear(
-                self.rank,
-                self.hidden_size,
-                bias=False,
-            )
-            for _ in range(self.num_orders)
-        ])
+        self.output_projection = nn.Linear(
+            self.rank,
+            self.hidden_size,
+            bias=False,
+        )
 
-        for projection in self.order_projections:
-            nn.init.normal_(
-                projection.weight,
-                mean=0.0,
-                std=0.02,
-            )
+        nn.init.normal_(
+            self.output_projection.weight,
+            mean=0.0,
+            std=0.02,
+        )
 
-        # ----------------------------------------------------
+        # --------------------------------------------------
         # CONTEXT-DEPENDENT ORDER GATE
-        # ----------------------------------------------------
+        # --------------------------------------------------
 
         self.gate = nn.Linear(
             self.hidden_size,
@@ -146,16 +130,14 @@ class TensorizedEngram(nn.Module):
         nn.init.zeros_(self.gate.weight)
         nn.init.constant_(self.gate.bias, -2.0)
 
-        self.dropout = nn.Dropout(float(dropout))
-
         # Fixed deterministic hash constants.
         self.hash_multipliers = tuple(
-            104729 + (i * 13007)
+            104729 + i * 13007
             for i in range(self.num_orders)
         )
 
         self.hash_offsets = tuple(
-            15485863 + (i * 32452843)
+            15485863 + i * 32452843
             for i in range(self.num_orders)
         )
 
@@ -167,61 +149,46 @@ class TensorizedEngram(nn.Module):
         return self.factor_table
 
     def _hash(self, tokens, position):
-        """
-        Deterministic integer hash.
-
-        tokens: [B, T], CPU int64
-        """
-
         multiplier = self.hash_multipliers[position]
         offset = self.hash_offsets[position]
 
-        hashed = (
+        return (
             tokens * multiplier + offset
-        ) % self.table_size
-
-        return hashed.long()
+        ).remainder(self.table_size).long()
 
     @staticmethod
     def _normalize_factor(factor):
-        """
-        Normalize each retrieved factor vector.
-
-        Keeps multiplicative composition numerically
-        better behaved across longer n-grams.
-        """
-
         eps = 1e-6
 
-        norm = factor.square().mean(
-            dim=-1,
-            keepdim=True,
-        ).add(eps).rsqrt()
+        norm = (
+            factor.square()
+            .mean(dim=-1, keepdim=True)
+            .add(eps)
+            .rsqrt()
+        )
 
         return factor * norm
 
     def _compose_order(self, tokens, order, factor_table):
         """
-        Compose one n-gram order.
-
-        tokens: [B, T], CPU
-        output: [B, T, rank], CPU
+        tokens: [B, T]
+        result: [B, T, rank]
 
         At position t, the n-gram ends at token t.
-        Positions without enough preceding context are zero.
+        No future token is accessed.
         """
 
         batch_size, seq_len = tokens.shape
+        device = tokens.device
 
         composed = torch.ones(
             batch_size,
             seq_len,
             self.rank,
             dtype=factor_table.dtype,
-            device="cpu",
+            device=device,
         )
 
-        # For an order-n n-gram, collect n tokens ending at t.
         for position in range(order):
 
             shift = order - 1 - position
@@ -230,6 +197,7 @@ class TensorizedEngram(nn.Module):
 
             if shift == 0:
                 shifted.copy_(tokens)
+
             elif shift < seq_len:
                 shifted[:, shift:] = tokens[:, :-shift]
 
@@ -253,25 +221,15 @@ class TensorizedEngram(nn.Module):
 
             composed = composed * selected
 
-        # Do not use incomplete n-grams at the beginning.
-        valid = torch.arange(seq_len) >= (order - 1)
-
-        composed = composed * valid.view(
-            1,
+        # Incomplete n-grams at the beginning are disabled.
+        valid = torch.arange(
             seq_len,
-            1,
-        )
+            device=device,
+        ) >= (order - 1)
 
-        return composed
+        return composed * valid.view(1, seq_len, 1)
 
     def forward(self, token_ids, hidden_states):
-        """
-        token_ids:     [B, T]
-        hidden_states: [B, T, hidden_size]
-
-        Returns:
-            hidden_states + gated Engram memory
-        """
 
         if token_ids.ndim != 2:
             raise ValueError("token_ids must have shape [B, T]")
@@ -291,71 +249,79 @@ class TensorizedEngram(nn.Module):
 
         if token_ids.device != hidden_states.device:
             raise ValueError(
-                "token_ids and hidden_states must be on the same device"
+                "token_ids and hidden_states must share a device"
             )
 
-        if token_ids.numel() > 0:
-            if token_ids.min().item() < 0:
-                raise ValueError("Negative token ID")
+        if token_ids.numel() == 0:
+            return hidden_states
 
-            if token_ids.max().item() >= self.vocab_size:
-                raise ValueError("Token ID exceeds vocabulary size")
+        if token_ids.min().item() < 0:
+            raise ValueError("Negative token ID")
+
+        if token_ids.max().item() >= self.vocab_size:
+            raise ValueError("Token ID exceeds vocabulary size")
 
         batch_size, seq_len = token_ids.shape
 
-        if seq_len == 0:
-            return hidden_states
+        factor_table = self.factors
+        factor_device = factor_table.device
 
-        # CPU factor lookup requires CPU token IDs.
-        # This transfer is differentiable only with respect
-        # to factors, which is exactly what we need.
-        tokens_cpu = token_ids.detach().to(
-            device="cpu",
+        # Transfer token IDs to the factor-table device.
+        tokens = token_ids.detach().to(
+            device=factor_device,
             dtype=torch.long,
         )
 
-        factor_table = self.factors
-
-        # The composed memory is transferred to the hidden
-        # state's device before its output projection.
-        memory = torch.zeros_like(hidden_states)
-
-        # Context-dependent gate for each order.
+        # Calculate context-dependent gates on the model device.
         gates = torch.sigmoid(
             self.gate(hidden_states)
+        )
+
+        # Move the small gate tensor to the factor device.
+        gates = gates.to(
+            device=factor_device,
+            dtype=factor_table.dtype,
+        )
+
+        # Compose and combine all orders on the factor device.
+        combined = torch.zeros(
+            batch_size,
+            seq_len,
+            self.rank,
+            device=factor_device,
+            dtype=factor_table.dtype,
         )
 
         for order in range(2, self.max_order + 1):
 
             order_index = order - 2
 
-            composed_cpu = self._compose_order(
-                tokens_cpu,
+            composed = self._compose_order(
+                tokens,
                 order,
                 factor_table,
             )
-
-            composed = composed_cpu.to(
-                device=hidden_states.device,
-                dtype=hidden_states.dtype,
-            )
-
-            projected = self.order_projections[
-                order_index
-            ](composed)
 
             order_gate = gates[
                 :, :, order_index:order_index + 1
             ]
 
-            memory = memory + order_gate * projected
+            combined = combined + composed * order_gate
 
-        return hidden_states + self.dropout(memory)
+        # Only one rank-dimensional tensor is transferred.
+        combined = combined.to(
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+
+        memory = self.output_projection(combined)
+
+        return hidden_states + memory
 
     def parameter_count(self):
         return sum(
-            parameter.numel()
-            for parameter in self.parameters()
+            p.numel()
+            for p in self.parameters()
         )
 
     def factor_parameter_count(self):
