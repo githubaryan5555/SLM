@@ -92,6 +92,36 @@ class TransformerBlock(nn.Module):
         x = self.moe_norm(x + ffn_output)
         return x
 
+
+
+    def forward_fal(self, x, first_attn_signal=None, is_first=False):
+        # Current layer attention
+        attn_output = self.attn(self.attn_norm(x))
+
+        # Capture and normalize the first attention output once
+        if is_first:
+            first_attn_signal = self.moe_norm(attn_output)
+
+        # FAL MLP input
+        moe_input = self.moe_norm(x) + first_attn_signal
+ 
+        # Existing MoE
+        ffn_output = self.moe(
+            moe_input,
+            track_router_stats=self.training,
+       )
+
+        # FAL residual equation
+        x = x + attn_output + ffn_output
+
+        if is_first:
+            return x, first_attn_signal
+
+        return x
+
+
+
+
 class SLM(nn.Module):
     """
     Complete language model.
@@ -179,8 +209,21 @@ class SLM(nn.Module):
 
         x = self.token_embedding(idx)
 
-        for block in self.blocks:
-            x = block(x)
+        first_attn_signal = None
+
+        for i, block in enumerate(self.blocks):
+            if i == 0:
+                x, first_attn_signal = block.forward_fal(
+                    x,
+                    is_first=True,
+                )
+            else:
+                x = block.forward_fal(
+                    x,
+                    first_attn_signal=first_attn_signal,
+        )
+
+        
 
         hidden = self.final_norm(x)
         logits = self.lm_head(hidden)
