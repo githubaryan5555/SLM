@@ -36,11 +36,6 @@ class ModelConfig:
     rope_beta_fast: int = 32
     rope_beta_slow: int = 1
 
-    # Sparse ResFormer
-    sparse_resformer_layers: tuple[int, ...] = (4, 5)
-    resformer_value_weight: float = 0.5
-    
-
     # Normalization
     rmsnorm_eps: float = 1e-6
 
