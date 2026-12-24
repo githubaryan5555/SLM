@@ -47,7 +47,7 @@ class ModelConfig:
     # MoE
     num_experts: int = 12
     top_k: int = 2
-    expert_intermediate_size: int = 2048
+    expert_intermediate_size: int = 1536
     use_shared_expert: bool = True
     shared_expert_intermediate_size: int = 3072
 
