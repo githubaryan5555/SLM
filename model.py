@@ -11,7 +11,7 @@ try:
     from .components.rmsnorm import RMSNorm
     from .components.rope import RoPE
     from .components.squaredrelu import SquaredReLU
-    
+
 except ImportError:
     from config import ModelConfig
     from components.attention import CausalSelfAttention
@@ -22,13 +22,12 @@ except ImportError:
     from components.squaredrelu import SquaredReLU
 
 
-
 class TransformerBlock(nn.Module):
     """
-    Transformer block with either MoE or dense SwiGLU FFN.
+    Transformer block with either MoE or dense SquaredReLU FFN.
 
     Main model: MoE
-    MTP block: Dense SwiGLU
+    MTP block: Dense SquaredReLU FFN
     """
 
     def __init__(self, config, use_moe=True):
@@ -52,20 +51,11 @@ class TransformerBlock(nn.Module):
             rope=rope,
             dropout=config.dropout,
             bias=config.bias,
-
-            
-            resformer_value_weight=config.resformer_value_weight,
-            if not isinstance(resformer_value_weight, (int, float)):
-                raise TypeError(
-                    "resformer_value_weight must be numeric."
-                )
-
-            if not 0.0 <= resformer_value_weight <= 1.0:
-                raise ValueError(
-                    "resformer_value_weight must be between 0 and 1."
-                )
-
-        
+            resformer_value_weight=getattr(
+                config,
+                "resformer_value_weight",
+                0.5,
+            ),
         )
 
         self.use_moe = use_moe
@@ -90,8 +80,15 @@ class TransformerBlock(nn.Module):
                 bias=config.bias,
             )
 
-        self.attn_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
-        self.moe_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
+        self.attn_norm = RMSNorm(
+            config.n_embd,
+            config.rmsnorm_eps,
+        )
+
+        self.moe_norm = RMSNorm(
+            config.n_embd,
+            config.rmsnorm_eps,
+        )
 
     def forward(
         self,
@@ -99,10 +96,10 @@ class TransformerBlock(nn.Module):
         value_residual=None,
         return_value=False,
     ):
-
         if return_value:
             attn_output, current_value = self.attn(
                 x,
+                value_residual=value_residual,
                 return_value=True,
             )
         else:
@@ -128,13 +125,14 @@ class TransformerBlock(nn.Module):
 
         return x
 
+
 class SLM(nn.Module):
     """
     Complete language model.
 
     Main model:
         Token Embedding
-        -> Transformer Blocks
+        -> Transformer Blocks with Sparse-ResFormer
         -> Final RMSNorm
         -> Shared LM Head
 
@@ -144,7 +142,8 @@ class SLM(nn.Module):
         -> Independent Transformer Block
         -> Shared LM Head
 
-    Exactly one MTP head is supported.
+    Sparse-ResFormer applies only to the main model.
+    MTP architecture is unchanged.
     """
 
     def __init__(self, config=None):
@@ -200,38 +199,53 @@ class SLM(nn.Module):
         if config.mtp_num_heads == 1:
             self.mtp = SequentialMTP(
                 dim=config.n_embd,
-                block_factory=lambda: TransformerBlock(config, use_moe=False),
+                block_factory=lambda: TransformerBlock(
+                    config,
+                    use_moe=False,
+                ),
                 eps=config.rmsnorm_eps,
             )
 
+        self.sparse_resformer_layers = tuple(
+            getattr(
+                config,
+                "sparse_resformer_layers",
+                (4, 5),
+            )
+        )
 
-    
     def _main_forward(self, idx):
+        """
+        Return main-model logits and final hidden states.
+
+        Sparse-ResFormer:
+            Layer 0 saves its attention values.
+            Configured later layers receive those values.
+
+        idx:    [B, T]
+        logits: [B, T, vocab_size]
+        hidden: [B, T, n_embd]
+        """
 
         x = self.token_embedding(idx)
 
         first_value = None
 
-        sparse_layers = self.config.sparse_resformer_layers
+        for i, block in enumerate(self.blocks):
 
-        for layer_idx, block in enumerate(self.blocks):
-
-            if layer_idx == 0:
-
+            if i == 0:
                 x, first_value = block(
                     x,
                     return_value=True,
                 )
 
-            elif layer_idx in sparse_layers:
-
+            elif i in self.sparse_resformer_layers:
                 x = block(
                     x,
                     value_residual=first_value,
                 )
 
             else:
-
                 x = block(x)
 
         hidden = self.final_norm(x)
@@ -239,28 +253,12 @@ class SLM(nn.Module):
 
         return logits, hidden
 
-        
-        
     def forward(
         self,
         idx,
         targets=None,
         return_loss_components=False,
     ):
-        """
-        Args:
-            idx:
-                Input token IDs [B, T].
-
-            targets:
-                Shifted next-token targets [B, T].
-                Required for training loss.
-
-        Returns:
-            logits: [B, T, vocab_size]
-            loss: scalar or None
-        """
-
         if idx.ndim != 2:
             raise ValueError("idx must have shape [B, T]")
 
@@ -287,18 +285,11 @@ class SLM(nn.Module):
 
             if self.mtp is not None:
 
-                # Reconstruct the original sequence:
-                #
-                # idx        = [t0, t1, ..., t(T-1)]
-                # targets    = [t1, t2, ..., tT]
-                # mtp_tokens = [t0, t1, ..., tT]
-
                 mtp_tokens = torch.cat(
                     (idx, targets[:, -1:]),
                     dim=1,
                 )
 
-                # Predict tokens[:, 2:] using MTP1.
                 mtp_logits = self.mtp(
                     tokens=mtp_tokens,
                     main_hidden=hidden,
@@ -313,7 +304,6 @@ class SLM(nn.Module):
                     mtp_loss_weight=self.config.mtp_loss_weight,
                 )
 
-                # Keep the existing training.py reporting interface.
                 mtp_losses = [mtp1_loss]
 
         if return_loss_components:
@@ -338,18 +328,6 @@ class SLM(nn.Module):
         temperature=1.0,
         top_k=None,
     ):
-        """
-        Autoregressive generation.
-
-        When MTP is enabled:
-            1. Main LM predicts one token.
-            2. MTP1 predicts the following token.
-            3. Both tokens are appended.
-
-        MTP1 is used only when another generated token
-        is still permitted by max_new_tokens.
-        """
-
         if idx.ndim != 2:
             raise ValueError("idx must have shape [B, T]")
 
@@ -367,20 +345,17 @@ class SLM(nn.Module):
 
             while generated < max_new_tokens:
 
-                # Keep the main-model context within block_size.
                 context = idx[:, -self.config.block_size:]
 
                 logits, _ = self._main_forward(context)
 
-                # ------------------------------------------
-                # First token: main model prediction
-                # ------------------------------------------
-
+                # Main model predicts the first token.
                 next_logits = logits[:, -1, :].float()
                 next_logits = next_logits / temperature
 
                 if top_k is not None and top_k > 0:
                     k = min(int(top_k), next_logits.size(-1))
+
                     threshold = torch.topk(
                         next_logits,
                         k,
@@ -392,26 +367,27 @@ class SLM(nn.Module):
                         float("-inf"),
                     )
 
-                probabilities = F.softmax(next_logits, dim=-1)
+                probabilities = F.softmax(
+                    next_logits,
+                    dim=-1,
+                )
 
                 main_token = torch.multinomial(
                     probabilities,
                     num_samples=1,
                 )
 
-                idx = torch.cat((idx, main_token), dim=1)
+                idx = torch.cat(
+                    (idx, main_token),
+                    dim=1,
+                )
+
                 generated += 1
 
-                # No MTP, or no remaining generation budget.
                 if self.mtp is None or generated >= max_new_tokens:
                     continue
 
-                # ------------------------------------------
-                # Prepare MTP1 input
-                # ------------------------------------------
-
-                # MTP needs main hidden states for the context
-                # containing the newly sampled main token.
+                # Recompute hidden states for context + main token.
                 extended = torch.cat(
                     (context, main_token),
                     dim=1,
@@ -421,9 +397,6 @@ class SLM(nn.Module):
 
                 _, extended_hidden = self._main_forward(extended)
 
-                # The dummy token is only a shape placeholder.
-                # It is never embedded by MTP because MTP uses
-                # tokens[:, 1:-1].
                 dummy = torch.zeros(
                     (extended.size(0), 1),
                     dtype=torch.long,
@@ -435,10 +408,7 @@ class SLM(nn.Module):
                     dim=1,
                 )
 
-                # ------------------------------------------
-                # Second token: MTP1 prediction
-                # ------------------------------------------
-
+                # MTP1 predicts the second token.
                 mtp_logits = self.mtp(
                     tokens=mtp_tokens,
                     main_hidden=extended_hidden,
@@ -451,6 +421,7 @@ class SLM(nn.Module):
 
                 if top_k is not None and top_k > 0:
                     k = min(int(top_k), second_logits.size(-1))
+
                     threshold = torch.topk(
                         second_logits,
                         k,
@@ -462,14 +433,21 @@ class SLM(nn.Module):
                         float("-inf"),
                     )
 
-                probabilities = F.softmax(second_logits, dim=-1)
+                probabilities = F.softmax(
+                    second_logits,
+                    dim=-1,
+                )
 
                 mtp1_token = torch.multinomial(
                     probabilities,
                     num_samples=1,
                 )
 
-                idx = torch.cat((idx, mtp1_token), dim=1)
+                idx = torch.cat(
+                    (idx, mtp1_token),
+                    dim=1,
+                )
+
                 generated += 1
 
         finally:
@@ -479,17 +457,12 @@ class SLM(nn.Module):
 
     @torch.no_grad()
     def update_router_bias(self):
-        """
-        Update router correction biases once after an optimizer step.
-        """
+        """Update router correction biases once after an optimizer step."""
 
         counts = []
 
         for block in self.blocks:
             counts.append(block.moe.update_router_bias())
-
-        #if self.mtp is not None:
-            #counts.append(self.mtp.block.moe.update_router_bias())
 
         return counts
 
@@ -500,22 +473,14 @@ class SLM(nn.Module):
         for block in self.blocks:
             block.moe.reset_router_stats()
 
-       # if self.mtp is not None:
-           # self.mtp.block.moe.reset_router_stats()
-
     @torch.no_grad()
     def get_router_stats(self):
         """Return expert assignment counts for every MoE layer."""
 
-        stats = {
+        return {
             f"layer_{i}": block.moe.get_router_stats()
             for i, block in enumerate(self.blocks)
         }
-
-        #if self.mtp is not None:
-           # stats["mtp_0"] = self.mtp.block.moe.get_router_stats()
-
-        return stats
 
     def parameter_count(self, trainable_only=False):
         """Count model parameters."""
