@@ -637,18 +637,15 @@ def main():
     train_forward = model
 
     if config.compile:
-        if config.use_tensorized_engram and config.engram_cpu_offload:
-            print(
-                "[COMPILE] Disabled because CPU-offloaded "
-                "Tensorized Engram uses CPU/GPU transfers."
-            )
-        else:
-            if not hasattr(torch, "compile"):
-                raise RuntimeError("torch.compile is unavailable")
+        if not hasattr(torch, "compile"):
+            raise RuntimeError("torch.compile is unavailable")
 
-            print("[COMPILE] Compiling training forward; first step may be slower")
-            train_forward = torch.compile(model)
+        print(
+            "[COMPILE] Compiling model. "
+            "Tensorized Engram will execute eagerly."
+        )
 
+        train_forward = torch.compile(model)
     
     start_step = 0
     train_cursor = 0
