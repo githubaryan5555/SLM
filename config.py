@@ -63,16 +63,6 @@ class ModelConfig:
     mtp_intermediate_size: int = 2048
 
 
-     # ============================================================
-    # TENSORIZED ENGRAM
-    # ============================================================
-
-    use_tensorized_engram: bool = True
-    engram_max_order: int = 9
-    engram_rank: int = 128
-    engram_cpu_offload: bool = True
-
-    
     # ============================================================
     # TRAIN VARIABLES
     # ============================================================
