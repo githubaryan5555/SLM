@@ -49,7 +49,7 @@ class ModelConfig:
     top_k: int = 2
     expert_intermediate_size: int = 1536
     use_shared_expert: bool = True
-    shared_expert_intermediate_size: int = 2048
+    shared_expert_intermediate_size: int = 3072
 
     # Router
     router_scoring_func: str = "sqrtsoftplus"
@@ -72,7 +72,7 @@ class ModelConfig:
     warmup_steps: int = 500
 
     # Batch configuration
-    batch_size: int = 10
+    batch_size: int = 8
     gradient_accumulation_steps: int = 1
 
     # Learning rate
