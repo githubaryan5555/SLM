@@ -11,6 +11,7 @@ try:
     from .components.rmsnorm import RMSNorm
     from .components.rope import RoPE
     from .components.squaredrelu import SquaredReLU
+    from .components.tensorized_engram import TensorizedEngram
     
 except ImportError:
     from config import ModelConfig
@@ -20,6 +21,7 @@ except ImportError:
     from components.rmsnorm import RMSNorm
     from components.rope import RoPE
     from components.squaredrelu import SquaredReLU
+    from components.tensorized_engram import TensorizedEngram
 
 
 
@@ -134,6 +136,18 @@ class SLM(nn.Module):
             config.n_embd,
         )
 
+        # Tensorized Engram
+        self.tensorized_engram = None
+
+        if config.use_tensorized_engram:
+            self.tensorized_engram = TensorizedEngram(
+                vocab_size=config.vocab_size,
+                hidden_size=config.n_embd,
+                max_order=config.engram_max_order,
+                rank=config.engram_rank,
+                cpu_offload=config.engram_cpu_offload,
+            )
+
         nn.init.normal_(
             self.token_embedding.weight,
             mean=0.0,
@@ -178,6 +192,10 @@ class SLM(nn.Module):
         """
 
         x = self.token_embedding(idx)
+        
+        if self.tensorized_engram is not None:
+            x = self.tensorized_engram(idx, x)
+        
 
         for block in self.blocks:
             x = block(x)
