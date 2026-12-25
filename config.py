@@ -73,7 +73,7 @@ class ModelConfig:
 
     # Batch configuration
     batch_size: int = 1
-    gradient_accumulation_steps: int = 1
+    gradient_accumulation_steps: int = 2
 
     # Learning rate
     learning_rate: float = 6e-4
