@@ -72,7 +72,7 @@ class ModelConfig:
     warmup_steps: int = 500
 
     # Batch configuration
-    batch_size: int = 2
+    batch_size: int = 1
     gradient_accumulation_steps: int = 1
 
     # Learning rate
