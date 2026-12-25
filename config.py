@@ -25,7 +25,7 @@ class ModelConfig:
 
     # Transformer dimensions
     n_layer: int = 8
-    n_embd: int = 768
+    n_embd: int = 896
     n_head: int = 8
     n_kv_head: int = 2
 
