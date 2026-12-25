@@ -44,33 +44,28 @@ class MixtureOfExperts(nn.Module):
         )
 
         # 🚀 OPTIMIZATION: Stack expert weights for vectorized batched matmul
-        # We initialize these as empty parameters first to ensure correct dtype/device
-        self.up_weights = nn.Parameter(torch.empty(num_experts, hidden_size, intermediate_size))
-        self.down_weights = nn.Parameter(torch.empty(num_experts, intermediate_size, hidden_size))
+        up_list = []
+        down_list = []
         
-        # Initialize stacked weights from standard SquaredReLU modules
         for i in range(num_experts):
             expert = SquaredReLU(hidden_size, intermediate_size, bias=False)
-            
-            # Fix: Ensure we map up_proj and down_proj correctly based on their actual shapes
-            # SquaredReLU usually has: up_proj [intermediate, hidden] and down_proj [hidden, intermediate] 
-            # OR vice versa depending on the 'dim' vs 'hidden_dim' argument order.
             
             up_w = expert.up_proj.weight.data
             down_w = expert.down_proj.weight.data
             
-            # If the shapes are transposed compared to our einsum expectations, we transpose them here.
-            # Our einsum expects: up_weights [E, H, I] and down_weights [E, I, H]
-            
+            # Dynamically check shapes and transpose if needed to match einsum expectations
             if up_w.shape == (intermediate_size, hidden_size):
-                self.up_weights[i] = up_w.t() # Transpose to [H, I]
-            else:
-                self.up_weights[i] = up_w     # Already [H, I]
-                
+                up_w = up_w.t()
             if down_w.shape == (hidden_size, intermediate_size):
-                self.down_weights[i] = down_w.t() # Transpose to [I, H]
-            else:
-                self.down_weights[i] = down_w     # Already [I, H]
+                down_w = down_w.t()
+                
+            # Clone to break the "view" link and avoid in-place autograd errors
+            up_list.append(up_w.clone())
+            down_list.append(down_w.clone())
+
+        # Stack into 3D tensors and wrap in nn.Parameter
+        self.up_weights = nn.Parameter(torch.stack(up_list))
+        self.down_weights = nn.Parameter(torch.stack(down_list))
 
         if shared_expert:
             self.shared_expert = SquaredReLU(hidden_size, shared_intermediate_size, bias=False)
