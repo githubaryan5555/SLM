@@ -24,7 +24,7 @@ class ModelConfig:
     block_size: int = 2048
 
     # Transformer dimensions
-    n_layer: int = 7
+    n_layer: int = 8
     n_embd: int = 768
     n_head: int = 8
     n_kv_head: int = 2
@@ -45,7 +45,7 @@ class ModelConfig:
     weight_tying: bool = True
 
     # MoE
-    num_experts: int = 12
+    num_experts: int = 8
     top_k: int = 2
     expert_intermediate_size: int = 1536
     use_shared_expert: bool = True
@@ -72,8 +72,8 @@ class ModelConfig:
     warmup_steps: int = 500
 
     # Batch configuration
-    batch_size: int = 2
-    gradient_accumulation_steps: int = 4
+    batch_size: int = 4
+    gradient_accumulation_steps: int = 2
 
     # Learning rate
     learning_rate: float = 6e-4
@@ -99,7 +99,7 @@ class ModelConfig:
     seed: int = 67
     device: str = "cuda"
     dtype: str = "float16"
-    compile: bool = False
+    compile: bool = True
 
     # Samples
     seed_text_max_tokens: int = 4
