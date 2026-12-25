@@ -1,32 +1,6 @@
-"""
-RoPE + YaRN (Rotary Positional Embedding)
-
-INPUT:
-    x: [batch, heads, seq_len, head_dim]
-    position_offset: Starting position for decoding.
-    dim: Rotary embedding dimension.
-    original_max_seq_len: Original context length.
-    scaling_factor: Context extension multiplier (e.g. 16x).
-    base: Rotary frequency base.
-    beta_fast, beta_slow: YaRN frequency correction parameters.
-
-OPERATION:
-    1. Calculate inverse rotary frequencies.
-    2. Apply YaRN frequency interpolation.
-    3. Generate positional sine and cosine.
-    4. Rotate even/odd dimension pairs.
-
-OUTPUT:
-    Position-encoded tensor with the same shape and dtype.
-
-PURPOSE:
-    Encode token positions and extend context length using YaRN.
-"""
-
 import math
 import torch
 import torch.nn as nn
-
 
 class RoPE(nn.Module):
     def __init__(
@@ -50,56 +24,62 @@ class RoPE(nn.Module):
             raise ValueError("Beta values must be positive.")
 
         # Original inverse frequencies
-        inv_freq = 1.0 / (
-            base ** (torch.arange(0, dim, 2).float() / dim)
-        )
+        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
 
         # YaRN correction range
         def correction(rotations):
-            return dim * math.log(
-                original_max_seq_len / (rotations * 2 * math.pi)
-            ) / (2 * math.log(base))
+            return dim * math.log(original_max_seq_len / (rotations * 2 * math.pi)) / (2 * math.log(base))
 
         low = max(0, math.floor(correction(beta_fast)))
         high = min(dim // 2 - 1, math.ceil(correction(beta_slow)))
 
         # Blend original and interpolated frequencies
-        ramp = (
-            torch.arange(dim // 2).float() - low
-        ) / max(high - low, 1)
-
+        ramp = (torch.arange(dim // 2).float() - low) / max(high - low, 1)
         ramp = ramp.clamp(0, 1)
 
-        inv_freq = (
-            inv_freq * (1 - ramp)
-            + (inv_freq / scaling_factor) * ramp
-        )
+        inv_freq = inv_freq * (1 - ramp) + (inv_freq / scaling_factor) * ramp
 
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+        
+        # Cache for training (position_offset=0, seq_len=block_size)
+        self._cos_cache = None
+        self._sin_cache = None
 
     def forward(self, x, position_offset=0):
-
         if position_offset < 0:
             raise ValueError("position_offset must be non-negative.")
-
         if not x.is_floating_point():
             raise TypeError("Input must be floating-point.")
-
         if x.size(-1) != self.inv_freq.numel() * 2:
             raise ValueError("Input head dimension does not match RoPE dim.")
 
-        # Generate positional frequencies in FP32
-        positions = torch.arange(
-            position_offset,
-            position_offset + x.size(-2),
-            device=x.device,
-            dtype=torch.float32,
+        seq_len = x.size(-2)
+        device = x.device
+
+        # Check if we can use the cache (valid for training where offset=0 and seq_len is constant)
+        use_cache = (
+            self._cos_cache is not None and
+            self._cos_cache.shape[-2] >= seq_len and
+            self._cos_cache.device == device and
+            position_offset == 0
         )
 
-        freqs = torch.outer(positions, self.inv_freq.float())
-
-        cos = freqs.cos()[None, None]
-        sin = freqs.sin()[None, None]
+        if use_cache:
+            cos = self._cos_cache[..., :seq_len, :]
+            sin = self._sin_cache[..., :seq_len, :]
+        else:
+            # Compute dynamically (used during generation when position_offset > 0)
+            positions = torch.arange(
+                position_offset,
+                position_offset + seq_len,
+                device=device,
+                dtype=torch.float32,
+            )
+            freqs = torch.outer(positions, self.inv_freq.float())
+            self._cos_cache = freqs.cos()[None, None]
+            self._sin_cache = freqs.sin()[None, None]
+            cos = self._cos_cache
+            sin = self._sin_cache
 
         # Rotate even and odd dimensions
         x1 = x[..., 0::2].float()
