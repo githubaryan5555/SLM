@@ -43,16 +43,34 @@ class MixtureOfExperts(nn.Module):
             use_expert_bias=use_expert_bias,
         )
 
-        # 🚀 OPTIMIZATION: Stack expert weights for vectorized batched matmul (torch.einsum)
-        # This completely eliminates the Python for-loop over experts.
+        # 🚀 OPTIMIZATION: Stack expert weights for vectorized batched matmul
+        # We initialize these as empty parameters first to ensure correct dtype/device
         self.up_weights = nn.Parameter(torch.empty(num_experts, hidden_size, intermediate_size))
         self.down_weights = nn.Parameter(torch.empty(num_experts, intermediate_size, hidden_size))
         
         # Initialize stacked weights from standard SquaredReLU modules
         for i in range(num_experts):
             expert = SquaredReLU(hidden_size, intermediate_size, bias=False)
-            self.up_weights[i] = expert.up_proj.weight.data
-            self.down_weights[i] = expert.down_proj.weight.data
+            
+            # Fix: Ensure we map up_proj and down_proj correctly based on their actual shapes
+            # SquaredReLU usually has: up_proj [intermediate, hidden] and down_proj [hidden, intermediate] 
+            # OR vice versa depending on the 'dim' vs 'hidden_dim' argument order.
+            
+            up_w = expert.up_proj.weight.data
+            down_w = expert.down_proj.weight.data
+            
+            # If the shapes are transposed compared to our einsum expectations, we transpose them here.
+            # Our einsum expects: up_weights [E, H, I] and down_weights [E, I, H]
+            
+            if up_w.shape == (intermediate_size, hidden_size):
+                self.up_weights[i] = up_w.t() # Transpose to [H, I]
+            else:
+                self.up_weights[i] = up_w     # Already [H, I]
+                
+            if down_w.shape == (hidden_size, intermediate_size):
+                self.down_weights[i] = down_w.t() # Transpose to [I, H]
+            else:
+                self.down_weights[i] = down_w     # Already [I, H]
 
         if shared_expert:
             self.shared_expert = SquaredReLU(hidden_size, shared_intermediate_size, bias=False)
