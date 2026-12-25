@@ -1,7 +1,7 @@
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 try:
     from .config import ModelConfig
@@ -11,7 +11,7 @@ try:
     from .components.rmsnorm import RMSNorm
     from .components.rope import RoPE
     from .components.squaredrelu import SquaredReLU
-    
+
 except ImportError:
     from config import ModelConfig
     from components.attention import CausalSelfAttention
@@ -20,8 +20,6 @@ except ImportError:
     from components.rmsnorm import RMSNorm
     from components.rope import RoPE
     from components.squaredrelu import SquaredReLU
-
-
 
 class TransformerBlock(nn.Module):
     """
@@ -179,8 +177,13 @@ class SLM(nn.Module):
 
         x = self.token_embedding(idx)
 
+        # Use gradient checkpointing during training to save VRAM
+        # while maintaining joint MTP training capability
         for block in self.blocks:
-            x = block(x)
+            if self.training:
+                x = checkpoint(block, x, use_reentrant=False)
+            else:
+                x = block(x)
 
         hidden = self.final_norm(x)
         logits = self.lm_head(hidden)
@@ -224,8 +227,11 @@ class SLM(nn.Module):
 
         if targets is not None:
 
+            # Removed .float() - PyTorch's cross_entropy handles
+            # FP16/BF16 natively and computes log-softmax in FP32
+            # inside the fused kernel without materializing full FP32 tensor
             main_loss = F.cross_entropy(
-                logits.reshape(-1, logits.size(-1)).float(),
+                logits.reshape(-1, logits.size(-1)),
                 targets.reshape(-1),
             )
 
@@ -245,6 +251,7 @@ class SLM(nn.Module):
                 )
 
                 # Predict tokens[:, 2:] using MTP1.
+                # Keep hidden attached for joint training
                 mtp_logits = self.mtp(
                     tokens=mtp_tokens,
                     main_hidden=hidden,
@@ -471,7 +478,6 @@ class SLM(nn.Module):
             for p in self.parameters()
             if not trainable_only or p.requires_grad
         )
-
 
 def build_model(config=None):
     """Construct the model using the supplied ModelConfig."""
