@@ -24,7 +24,7 @@ class ModelConfig:
     block_size: int = 2048
 
     # Transformer dimensions
-    n_layer: int = 8
+    n_layer: int = 16
     n_embd: int = 768
     n_head: int = 8
     n_kv_head: int = 2
@@ -45,8 +45,8 @@ class ModelConfig:
     weight_tying: bool = True
 
     # MoE
-    num_experts: int = 4
-    top_k: int = 4
+    num_experts: int = 1
+    top_k: int = 1
     expert_intermediate_size: int = 1536
     use_shared_expert: bool = True
     shared_expert_intermediate_size: int = 3072
