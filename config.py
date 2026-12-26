@@ -54,7 +54,7 @@ class ModelConfig:
     top_k: int = 1
     expert_intermediate_size: int = 1536
     use_shared_expert: bool = True
-    shared_expert_intermediate_size: int = 2048
+    shared_expert_intermediate_size: int = 3072
 
     # Router
     router_scoring_func: str = "sqrtsoftplus"
@@ -65,7 +65,7 @@ class ModelConfig:
     # Multi-Token Prediction
     mtp_num_heads: int = 1
     mtp_loss_weight: float = 0.3
-    mtp_intermediate_size: int = 1024
+    mtp_intermediate_size: int = 2048
 
 
     # ============================================================
