@@ -32,7 +32,7 @@ class ModelConfig:
 
     # MIXTURE OF DEPTHS (MoD)
     use_mod: bool = True  # Set to True to enable MoD
-    mod_capacity_factor: float = 0.25 # Percentage of tokens to process per layer (0.5 = 50%)
+    mod_capacity_factor: float = 0.5 # Percentage of tokens to process per layer (0.5 = 50%)
 
     
     # Attention / RoPE
@@ -64,7 +64,7 @@ class ModelConfig:
     router_bias_update_rate: float = 0.025
 
     # Multi-Token Prediction
-    mtp_num_heads: int = 1
+    mtp_num_heads: int = 0
     mtp_loss_weight: float = 0.3
     mtp_intermediate_size: int = 2048
 
