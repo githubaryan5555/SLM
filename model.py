@@ -25,15 +25,27 @@ except ImportError:
 
 
 class TransformerBlock(nn.Module):
+    """
+    Transformer block with optional MoE/Dense SwiGLU FFN
+    and optional Mixture-of-Depths (MoD) token skipping.
+    
+    Main model: MoE (or dense)
+    MTP block: Dense SwiGLU
+    """
+
     def __init__(self, config, use_moe=True):
         super().__init__()
+
         self.config = config
         self.use_moe = use_moe
-        
-        # --- NEW: MoD Configuration ---
         self.use_mod = getattr(config, 'use_mod', False)
 
+        # --------------------------------------------------
+        # Positional Encoding
+        # --------------------------------------------------
+
         head_dim = config.n_embd // config.n_head
+
         rope = RoPE(
             dim=head_dim,
             original_max_seq_len=config.rope_original_max_seq_len,
@@ -43,6 +55,10 @@ class TransformerBlock(nn.Module):
             beta_slow=config.rope_beta_slow,
         )
 
+        # --------------------------------------------------
+        # Attention
+        # --------------------------------------------------
+
         self.attn = CausalSelfAttention(
             n_embd=config.n_embd,
             n_head=config.n_head,
@@ -51,6 +67,10 @@ class TransformerBlock(nn.Module):
             dropout=config.dropout,
             bias=config.bias,
         )
+
+        # --------------------------------------------------
+        # FFN: MoE or Dense
+        # --------------------------------------------------
 
         if self.use_moe:
             self.moe = MixtureOfExperts(
@@ -68,69 +88,99 @@ class TransformerBlock(nn.Module):
         else:
             self.dense_mlp = SquaredReLU(
                 dim=config.n_embd,
-                hidden_dim=config.mtp_intermediate_size, # or config.n_embd * 4, depending on your config
+                hidden_dim=config.mtp_intermediate_size,
                 bias=config.bias,
             )
+
+        # --------------------------------------------------
+        # Normalization
+        # --------------------------------------------------
 
         self.attn_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
         self.moe_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
 
-        # --- NEW: Initialize MoD Router if enabled ---
+        # --------------------------------------------------
+        # MoD Router (optional)
+        # --------------------------------------------------
+
         if self.use_mod:
             self.mod_router = MoDRouter(
                 hidden_size=config.n_embd,
                 capacity_factor=getattr(config, 'mod_capacity_factor', 0.5),
-                use_bias=config.use_expert_bias, # Reuse your existing bias config
+                use_bias=config.use_expert_bias,
             )
 
+    # ======================================================
+    # Forward
+    # ======================================================
+
     def forward(self, x):
-        # 1. Attention is ALWAYS computed to preserve causal sequence integrity
+        """
+        Input:
+            x: [batch_size, seq_len, hidden_size]
+        Output:
+            [batch_size, seq_len, hidden_size]
+        """
+
+        # --------------------------------------------------
+        # 1. Attention (always computed for causal integrity)
+        # --------------------------------------------------
+
         x = self.attn_norm(x + self.attn(x))
 
-        # 2. MoD Logic: Conditionally skip FFN/MoE
+        # --------------------------------------------------
+        # 2. MoD Routing: skip FFN for low-priority tokens
+        # --------------------------------------------------
+
         if self.use_mod:
             original_shape = x.shape
             x_flat = x.reshape(-1, self.config.n_embd)
-            
-            # Get boolean mask and indices of tokens to process
+
+            # Decide which tokens to process
             mask, indices = self.mod_router(x_flat)
-            
-            # Update router bias during training to maintain capacity
+
+            # Keep router balanced during training
             if self.training:
-                self.mod_router.update_bias(mask, update_rate=self.config.router_bias_update_rate)
-            
-            # Start with a copy of x_flat (skipped tokens just pass through via residual)
+                self.mod_router.update_bias(
+                    mask,
+                    update_rate=self.config.router_bias_update_rate,
+                )
+
+            # Skipped tokens pass through via residual (clone of input)
             x_out_flat = x_flat.clone()
-            
-            num_active = mask.sum().item()
-            if num_active > 0:
-                # Extract ONLY the tokens that need processing
+
+            # NOTE: use mask.any() instead of .item() to avoid torch.compile graph breaks
+            if mask.any():
                 x_selected = x_flat[indices]
-                
-                # Pass active tokens to MoE or Dense MLP
+
                 if self.use_moe:
-                    # moe.py handles flattening internally, so [num_active, hidden] works perfectly
-                    ffn_output = self.moe(x_selected, track_router_stats=self.training)
+                    ffn_output = self.moe(
+                        x_selected,
+                        track_router_stats=self.training,
+                    )
                 else:
                     ffn_output = self.dense_mlp(x_selected)
-                
-                # Apply norm and add residual ONLY for active tokens
+
+                # Apply norm + residual ONLY to processed tokens
                 x_out_flat[indices] = self.moe_norm(x_selected + ffn_output)
-            
-            # Reshape back to [batch, seq, hidden]
+
             return x_out_flat.reshape(original_shape)
-        
-        # 3. Original Fallback (if use_mod is False in config)
+
+        # --------------------------------------------------
+        # 3. Standard FFN path (MoD disabled)
+        # --------------------------------------------------
+
         if self.use_moe:
-            ffn_output = self.moe(x, track_router_stats=self.training)
+            ffn_output = self.moe(
+                x,
+                track_router_stats=self.training,
+            )
         else:
             ffn_output = self.dense_mlp(x)
-            
+
         x = self.moe_norm(x + ffn_output)
         return x
 
-        
-    
 
 class SLM(nn.Module):
     """
