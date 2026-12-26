@@ -21,7 +21,7 @@ class ModelConfig:
 
     # Tokenizer and sequence
     vocab_size: int = 16384
-    block_size: int = 1024
+    block_size: int = 2048
 
     # Transformer dimensions
     n_layer: int = 7
@@ -50,7 +50,7 @@ class ModelConfig:
     weight_tying: bool = True
 
     # MoE
-    num_experts: int = 8
+    num_experts: int = 12
     top_k: int = 2
     expert_intermediate_size: int = 1536
     use_shared_expert: bool = True
