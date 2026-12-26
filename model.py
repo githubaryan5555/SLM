@@ -33,14 +33,12 @@ class TransformerBlock(nn.Module):
     MTP block: Dense SwiGLU
     """
 
-    def __init__(self, config, use_moe=True, layer_idx=0):
+    def __init__(self, config, use_moe=True):
         super().__init__()
 
         self.config = config
         self.use_moe = use_moe
-        self.layer_idx = layer_idx
-        
-        self.use_mod = (getattr(config, 'use_mod', False) and layer_idx >= getattr(config, 'mod_start_layer', 0))
+        self.use_mod = getattr(config, 'use_mod', False)
 
         # --------------------------------------------------
         # Positional Encoding
@@ -233,8 +231,8 @@ class SLM(nn.Module):
         )
 
         self.blocks = nn.ModuleList([
-            TransformerBlock(config, use_moe=True, layer_idx=i)
-            for i in range(config.n_layer)
+            TransformerBlock(config)
+            for _ in range(config.n_layer)
         ])
 
         self.final_norm = RMSNorm(
