@@ -29,6 +29,12 @@ class ModelConfig:
     n_head: int = 8
     n_kv_head: int = 2
 
+
+     # MIXTURE OF DEPTHS (MoD)
+    use_mod: bool = Ture  # Set to True to enable MoD
+    mod_capacity_factor: float = 0.5  # Percentage of tokens to process per layer (0.5 = 50%)
+
+    
     # Attention / RoPE
     rope_base: float = 10000.0
     rope_scaling_factor: float = 1.0
