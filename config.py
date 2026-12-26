@@ -64,8 +64,8 @@ class ModelConfig:
     router_bias_update_rate: float = 0.025
 
     # Multi-Token Prediction
-    mtp_num_heads: int = 0
-    mtp_loss_weight: float = 0.3
+    mtp_num_heads: int = 1
+    mtp_loss_weight: float = 0.45
     mtp_intermediate_size: int = 2048
 
 
