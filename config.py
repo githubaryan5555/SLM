@@ -32,7 +32,7 @@ class ModelConfig:
 
     # MIXTURE OF DEPTHS (MoD)
     use_mod: bool = True  # Set to True to enable MoD
-    mod_capacity_factor: float = 0.75 # Percentage of tokens to process per layer (0.5 = 50%)
+    mod_capacity_factor: float = 0.25 # Percentage of tokens to process per layer (0.5 = 50%)
 
     
     # Attention / RoPE
