@@ -21,7 +21,7 @@ class ModelConfig:
 
     # Tokenizer and sequence
     vocab_size: int = 16384
-    block_size: int = 2048
+    block_size: int = 1024
 
     # Transformer dimensions
     n_layer: int = 7
@@ -31,7 +31,7 @@ class ModelConfig:
 
 
     # MIXTURE OF DEPTHS (MoD)
-    use_mod: bool = False  # Set to True to enable MoD
+    use_mod: bool = Flase  # Set to True to enable MoD
     mod_capacity_factor: float = 0.5 # Percentage of tokens to process per layer (0.5 = 50%)
     
     # Attention / RoPE
