@@ -31,9 +31,9 @@ class ModelConfig:
 
 
     # MIXTURE OF DEPTHS (MoD)
-    use_mod: bool = True  # Set to True to enable MoD
+    use_mod: bool = Flase  # Set to True to enable MoD
     mod_capacity_factor: float = 0.5 # Percentage of tokens to process per layer (0.5 = 50%)
-
+    mod_start_layer: int = 2
     
     # Attention / RoPE
     rope_base: float = 10000.0
