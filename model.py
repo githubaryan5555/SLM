@@ -11,7 +11,6 @@ try:
     from .components.rmsnorm import RMSNorm
     from .components.rope import RoPE
     from .components.squaredrelu import SquaredReLU
-    from .components.mod_router import MoDRouter
     
 except ImportError:
     from config import ModelConfig
@@ -21,28 +20,19 @@ except ImportError:
     from components.rmsnorm import RMSNorm
     from components.rope import RoPE
     from components.squaredrelu import SquaredReLU
-    from components.mod_router import MoDRouter
+
 
 
 class TransformerBlock(nn.Module):
     """
-    Transformer block with optional MoE/Dense SwiGLU FFN
-    and optional Mixture-of-Depths (MoD) token skipping.
-    
-    Main model: MoE (or dense)
+    Transformer block with either MoE or dense SwiGLU FFN.
+
+    Main model: MoE
     MTP block: Dense SwiGLU
     """
 
     def __init__(self, config, use_moe=True):
         super().__init__()
-
-        self.config = config
-        self.use_moe = use_moe
-        self.use_mod = getattr(config, 'use_mod', False)
-
-        # --------------------------------------------------
-        # Positional Encoding
-        # --------------------------------------------------
 
         head_dim = config.n_embd // config.n_head
 
@@ -55,10 +45,6 @@ class TransformerBlock(nn.Module):
             beta_slow=config.rope_beta_slow,
         )
 
-        # --------------------------------------------------
-        # Attention
-        # --------------------------------------------------
-
         self.attn = CausalSelfAttention(
             n_embd=config.n_embd,
             n_head=config.n_head,
@@ -68,9 +54,7 @@ class TransformerBlock(nn.Module):
             bias=config.bias,
         )
 
-        # --------------------------------------------------
-        # FFN: MoE or Dense
-        # --------------------------------------------------
+        self.use_moe = use_moe
 
         if self.use_moe:
             self.moe = MixtureOfExperts(
@@ -92,83 +76,11 @@ class TransformerBlock(nn.Module):
                 bias=config.bias,
             )
 
-        # --------------------------------------------------
-        # Normalization
-        # --------------------------------------------------
-
         self.attn_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
         self.moe_norm = RMSNorm(config.n_embd, config.rmsnorm_eps)
 
-        # --------------------------------------------------
-        # MoD Router (optional)
-        # --------------------------------------------------
-
-        if self.use_mod:
-            self.mod_router = MoDRouter(
-                hidden_size=config.n_embd,
-                capacity_factor=getattr(config, 'mod_capacity_factor', 0.5),
-                use_bias=config.use_expert_bias,
-            )
-
-    # ======================================================
-    # Forward
-    # ======================================================
-
     def forward(self, x):
-        """
-        Input:
-            x: [batch_size, seq_len, hidden_size]
-        Output:
-            [batch_size, seq_len, hidden_size]
-        """
-
-        # --------------------------------------------------
-        # 1. Attention (always computed for causal integrity)
-        # --------------------------------------------------
-
         x = self.attn_norm(x + self.attn(x))
-
-        # --------------------------------------------------
-        # 2. MoD Routing: skip FFN for low-priority tokens
-        # --------------------------------------------------
-
-        if self.use_mod:
-            original_shape = x.shape
-            x_flat = x.reshape(-1, self.config.n_embd)
-
-            # Decide which tokens to process
-            mask, indices = self.mod_router(x_flat)
-
-            # Keep router balanced during training
-            if self.training:
-                self.mod_router.update_bias(
-                    mask,
-                    update_rate=self.config.router_bias_update_rate,
-                )
-
-            # Skipped tokens pass through via residual (clone of input)
-            x_out_flat = x_flat.clone()
-
-            # NOTE: use mask.any() instead of .item() to avoid torch.compile graph breaks
-            if mask.any():
-                x_selected = x_flat[indices]
-
-                if self.use_moe:
-                    ffn_output = self.moe(
-                        x_selected,
-                        track_router_stats=self.training,
-                    )
-                else:
-                    ffn_output = self.dense_mlp(x_selected)
-
-                # Apply norm + residual ONLY to processed tokens
-                x_out_flat[indices] = self.moe_norm(x_selected + ffn_output)
-
-            return x_out_flat.reshape(original_shape)
-
-        # --------------------------------------------------
-        # 3. Standard FFN path (MoD disabled)
-        # --------------------------------------------------
 
         if self.use_moe:
             ffn_output = self.moe(
@@ -177,10 +89,8 @@ class TransformerBlock(nn.Module):
             )
         else:
             ffn_output = self.dense_mlp(x)
-
         x = self.moe_norm(x + ffn_output)
         return x
-
 
 class SLM(nn.Module):
     """
